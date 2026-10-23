@@ -298,3 +298,142 @@ async def delete_assignment(course_identifier: Union[str, int], assignment_id: U
     course_id = await get_course_id(course_identifier)
     a = await canvas_request("DELETE", f"/courses/{course_id}/assignments/{assignment_id}")
     return f"Deleted assignment '{a.get('name', assignment_id)}'."
+
+
+def _parse_iso(value: Optional[str]):
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+    except ValueError:
+        return None
+
+
+def _parse_ids(student_ids: Union[str, int, list]) -> list[int]:
+    if isinstance(student_ids, (list, tuple)):
+        raw = student_ids
+    else:
+        raw = str(student_ids).split(",")
+    return [int(str(s).strip()) for s in raw if str(s).strip()]
+
+
+def _format_override(o: dict, names: dict[int, str]) -> str:
+    if o.get("student_ids"):
+        who = ", ".join(f"{names.get(s, 'student')} ({s})" for s in o["student_ids"])
+    elif o.get("course_section_id"):
+        who = f"Section {o['course_section_id']}"
+    elif o.get("group_id"):
+        who = f"Group {o['group_id']}"
+    else:
+        who = "(unknown target)"
+    return (
+        f"Override ID: {o.get('id')}\n"
+        f"Title: {o.get('title')}\n"
+        f"For: {who}\n"
+        f"Due: {format_date(o.get('due_at'))}\n"
+        f"Available: {format_date(o.get('unlock_at'))} → {format_date(o.get('lock_at'))}"
+    )
+
+
+async def _student_names(course_id: int) -> dict[int, str]:
+    users = await canvas_paginated(f"/courses/{course_id}/users", {"enrollment_type[]": "student"})
+    return {u["id"]: u.get("name", "") for u in users if "id" in u}
+
+
+async def list_assignment_overrides(course_identifier: Union[str, int], assignment_id: Union[str, int]) -> str:
+    """List an assignment's date overrides — per-student extensions and section/group dates — next to the
+    dates everyone else gets. Works for Classic and New Quizzes too, using the quiz's assignment ID."""
+    course_id = await get_course_id(course_identifier)
+    a = await canvas_request("GET", f"/courses/{course_id}/assignments/{assignment_id}")
+    overrides = await canvas_paginated(f"/courses/{course_id}/assignments/{assignment_id}/overrides")
+    header = (
+        f"Assignment: {a.get('name')} (ID: {a.get('id')})\n"
+        f"Everyone else — Due: {format_date(a.get('due_at'))}, {_availability(a)}"
+    )
+    if not overrides:
+        return header + "\n\nNo overrides — everyone has the dates above."
+    names = await _student_names(course_id)
+    return header + f"\n\n{len(overrides)} override(s):\n\n" + "\n\n".join(
+        _format_override(o, names) for o in overrides
+    )
+
+
+async def set_student_due_date(
+    course_identifier: Union[str, int],
+    assignment_id: Union[str, int],
+    student_ids: Union[str, int, list],
+    due_at: Optional[str] = None,
+    unlock_at: Optional[str] = None,
+    lock_at: Optional[str] = None,
+    title: Optional[str] = None,
+) -> str:
+    """Give one or more students their own dates on an assignment (an extension or early/late window)
+    without changing anyone else's — this is a Canvas assignment override. student_ids is a Canvas user ID
+    or comma-separated list (look them up with list_users). Dates are ISO-8601; "" clears a date for these
+    students (e.g. lock_at="" means they are never locked out). Dates you leave out fall back to the
+    assignment's own dates, so if the new due date is after the assignment's "Available until" (lock_at),
+    also pass a later lock_at or "" or the student will be locked out before it — the tool refuses that case.
+    If these exact students already have an override it is updated in place; a student can only be in one
+    per-student override per assignment, so remove_assignment_override first to regroup them.
+    For quizzes, use the quiz's assignment ID (shown by list_quizzes / list_new_quizzes)."""
+    course_id = await get_course_id(course_identifier)
+    ids = _parse_ids(student_ids)
+    if not ids:
+        return "Provide at least one student ID."
+    if due_at is None and unlock_at is None and lock_at is None:
+        return "Provide at least one of due_at, unlock_at, lock_at."
+
+    base = f"/courses/{course_id}/assignments/{assignment_id}"
+    a = await canvas_request("GET", base)
+    effective_lock = lock_at if lock_at is not None else a.get("lock_at")
+    due, lock = _parse_iso(due_at), _parse_iso(effective_lock)
+    if due and lock and due > lock:
+        return (
+            f"Not set: the new due date {format_date(due_at)} is after the assignment's "
+            f"\"Available until\" {format_date(effective_lock)}, so the student would be locked out first. "
+            "Pass a later lock_at (or lock_at=\"\" for no lock) in the same call."
+        )
+
+    fields: dict = {"student_ids": ids}
+    _set_date(fields, "due_at", due_at)
+    _set_date(fields, "unlock_at", unlock_at)
+    _set_date(fields, "lock_at", lock_at)
+    if title:
+        fields["title"] = title
+
+    overrides = await canvas_paginated(f"{base}/overrides")
+    wanted = set(ids)
+    existing = next((o for o in overrides if set(o.get("student_ids") or []) == wanted), None)
+    clashes = [
+        o for o in overrides
+        if o is not existing and wanted & set(o.get("student_ids") or [])
+    ]
+    if clashes:
+        return (
+            "Not set: some of these students already have a different override on this assignment:\n\n"
+            + "\n\n".join(_format_override(o, {}) for o in clashes)
+            + "\n\nUse remove_assignment_override on it first, then set the dates again."
+        )
+
+    if existing:
+        o = await canvas_request(
+            "PUT", f"{base}/overrides/{existing['id']}", json_body={"assignment_override": fields}
+        )
+        verb = "Updated"
+    else:
+        o = await canvas_request("POST", f"{base}/overrides", json_body={"assignment_override": fields})
+        verb = "Created"
+    names = await _student_names(course_id)
+    return f"{verb} override on '{a.get('name')}':\n\n" + _format_override(o, names)
+
+
+async def remove_assignment_override(
+    course_identifier: Union[str, int], assignment_id: Union[str, int], override_id: Union[str, int]
+) -> str:
+    """Permanently delete one assignment override (get the ID from list_assignment_overrides). The students
+    or section it covered go back to the assignment's regular dates. This cannot be undone."""
+    course_id = await get_course_id(course_identifier)
+    o = await canvas_request(
+        "DELETE", f"/courses/{course_id}/assignments/{assignment_id}/overrides/{override_id}"
+    )
+    return f"Removed override '{o.get('title', override_id)}' — those students now have the assignment's regular dates."

@@ -26,7 +26,8 @@ async def list_quizzes(course_identifier: Union[str, int]) -> str:
     if not quizzes:
         return "No classic quizzes found — try list_new_quizzes (most current courses use New Quizzes)."
     lines = [
-        f"ID: {q.get('id')}\nTitle: {q.get('title')}\nDue: {format_date(q.get('due_at'))}\n"
+        f"ID: {q.get('id')}\nAssignment ID: {q.get('assignment_id') or '(none — ungraded survey/practice)'}\n"
+        f"Title: {q.get('title')}\nDue: {format_date(q.get('due_at'))}\n"
         f"Points: {q.get('points_possible')}\nPublished: {'Yes' if q.get('published') else 'No'}"
         for q in quizzes
     ]
