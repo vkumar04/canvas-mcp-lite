@@ -56,6 +56,38 @@ def _pts(value) -> str:
     return str(int(f)) if f.is_integer() else f"{f:g}"
 
 
+def _is_hidden(sub: dict) -> bool:
+    """True when the submission has a grade the student can't see yet: Canvas
+    leaves posted_at null until the instructor posts grades (manual post policy
+    or "Hide grades"). Instructor tokens still receive the score."""
+    if "posted_at" not in sub or sub.get("posted_at"):
+        return False
+    return sub.get("score") is not None or bool(sub.get("grade")) or bool(sub.get("excused"))
+
+
+def _grade_pair(grade, score) -> str:
+    return f"{grade or '—'} ({_pts(score)}%)"
+
+
+def _course_grade_lines(g: dict) -> str:
+    """Student-visible course grade, plus the instructor-only grade that counts
+    hidden (unposted) scores when Canvas reports one that differs."""
+    text = (
+        f"Current grade: {_grade_pair(g.get('current_grade'), g.get('current_score'))} on graded work"
+        f" | Final if missing work stays zero: {_grade_pair(g.get('final_grade'), g.get('final_score'))}"
+    )
+    if "unposted_current_score" in g and (
+        g.get("unposted_current_score") != g.get("current_score")
+        or g.get("unposted_final_score") != g.get("final_score")
+    ):
+        text += (
+            "\n  (that is what the student sees) Including grades hidden from the student: current "
+            f"{_grade_pair(g.get('unposted_current_grade'), g.get('unposted_current_score'))}"
+            f" | final {_grade_pair(g.get('unposted_final_grade'), g.get('unposted_final_score'))}"
+        )
+    return text
+
+
 def _submission_status(sub: dict, now: datetime) -> tuple[str, str]:
     """(bucket, human status) for one submission row.
     Buckets: graded, zero, submitted, missing, excused, upcoming, none."""
@@ -98,6 +130,9 @@ async def get_student_grades(
     """One student's full grade record in a course: current and final grade, last
     activity, then every published assignment in due-date order with score and
     status (graded / zero / submitted but ungraded / MISSING / excused / not yet due).
+    Shows ALL grades, including ones hidden from the student (not yet posted):
+    those rows are marked "HIDDEN from student", and the course grade is given
+    both as the student sees it and including the hidden scores.
     Use this before assigning a zero, writing to a student about their standing,
     or judging whether someone has "checked out" — it shows the whole pattern,
     not one assignment. Set include_other_courses=True to also list the student's
@@ -123,9 +158,8 @@ async def get_student_grades(
         student_name = (enr.get("user") or {}).get("name") or student_name
         g = enr.get("grades") or {}
         standing = (
-            f"Current grade: {g.get('current_grade') or '—'} ({_pts(g.get('current_score'))}%) on graded work"
-            f" | Final if missing work stays zero: {g.get('final_grade') or '—'} ({_pts(g.get('final_score'))}%)"
-            f"\nLast activity in course: {format_date(enr.get('last_activity_at'))}"
+            _course_grade_lines(g)
+            + f"\nLast activity in course: {format_date(enr.get('last_activity_at'))}"
             f" | Total activity time: {round((enr.get('total_activity_time') or 0) / 3600, 1)} h"
             f" | Enrollment: {enr.get('enrollment_state', '?')}"
         )
@@ -159,6 +193,9 @@ async def get_student_grades(
             extra.append(f"graded {format_date(sub['graded_at'])}")
         if (sub.get("attempt") or 0) > 1:
             extra.append(f"{sub['attempt']} attempts")
+        if _is_hidden(sub):
+            counts["hidden"] = counts.get("hidden", 0) + 1
+            extra.append("HIDDEN from student — not posted yet")
         lines.append(
             f"- {a.get('name', f'assignment {sub.get("assignment_id")}')} "
             f"(due {format_date(a.get('due_at'))}): {status}"
@@ -173,6 +210,7 @@ async def get_student_grades(
         f"{n('submitted')} submitted awaiting grade, {n('missing')} missing, {n('excused')} excused, "
         f"{n('upcoming')} not yet due"
         + (f", {n('none')} with no due date" if n("none") else "")
+        + (f"; {n('hidden')} grade(s) hidden from the student" if n("hidden") else "")
         + (f". ({hidden} unpublished assignment(s) hidden.)" if hidden else ".")
     )
 
@@ -228,4 +266,129 @@ async def get_student_grades(
                 )
             if not found:
                 out.append("- none")
+    return "\n".join(out)
+
+
+def _cell(sub: Optional[dict], points) -> str:
+    """Compact gradebook cell for one student x assignment."""
+    if not sub:
+        return "—"
+    if sub.get("excused"):
+        text = "excused"
+    elif sub.get("score") is not None:
+        text = f"{_pts(sub['score'])}/{_pts(points)}"
+    elif sub.get("workflow_state") in ("submitted", "pending_review") or sub.get("submitted_at"):
+        text = "ungraded"
+    elif sub.get("missing"):
+        text = "missing"
+    else:
+        text = "—"
+    if sub.get("late") and text not in ("—", "excused"):
+        text += " late"
+    return text + ("*" if _is_hidden(sub) else "")
+
+
+async def get_gradebook(
+    course_identifier: Union[str, int],
+    hidden_only: bool = False,
+    include_unpublished: bool = False,
+) -> str:
+    """The whole course gradebook as the instructor sees it: every active student's
+    course grade and score on every published assignment, INCLUDING grades hidden
+    from students (not yet posted — manual post policy or "Hide grades"). Hidden
+    scores are marked with *, each student's course grade is shown both as the
+    student sees it and including hidden scores, and assignments holding hidden
+    grades are listed up top. hidden_only=True lists just the hidden grades (what
+    students will see change when you post). include_unpublished=True adds
+    unpublished assignments. Use get_student_grades for one student in depth, and
+    post_grades to release hidden grades (that notifies students)."""
+    course_id = await get_course_id(course_identifier)
+    enrollments, assignments, subs = await asyncio.gather(
+        canvas_paginated(
+            f"/courses/{course_id}/enrollments",
+            {"type[]": "StudentEnrollment", "state[]": "active"},
+        ),
+        canvas_paginated(f"/courses/{course_id}/assignments", {"order_by": "due_at"}),
+        canvas_paginated(
+            f"/courses/{course_id}/students/submissions",
+            {"student_ids[]": "all"},
+            max_pages=200,
+        ),
+    )
+
+    if not include_unpublished:
+        assignments = [a for a in assignments if a.get("published") is not False]
+    assignments = sorted(
+        assignments, key=lambda a: (a.get("due_at") is None, a.get("due_at") or "", a.get("position") or 0)
+    )
+    by_id = {str(a.get("id")): a for a in assignments}
+
+    students: dict[str, dict] = {}
+    for e in enrollments:
+        uid = str(e.get("user_id") or (e.get("user") or {}).get("id"))
+        students.setdefault(uid, e)  # first section wins; grades are course-wide
+
+    cells: dict[tuple[str, str], dict] = {}
+    for sub in subs:
+        aid, uid = str(sub.get("assignment_id")), str(sub.get("user_id"))
+        if aid in by_id and uid in students:
+            cells[(uid, aid)] = sub
+
+    hidden_by_assignment: dict[str, int] = {}
+    for (uid, aid), sub in cells.items():
+        if _is_hidden(sub):
+            hidden_by_assignment[aid] = hidden_by_assignment.get(aid, 0) + 1
+    total_hidden = sum(hidden_by_assignment.values())
+
+    out = [
+        f"Gradebook for course {course_id}: {len(students)} active student(s), "
+        f"{len(assignments)} {'' if include_unpublished else 'published '}assignment(s). "
+        f"{total_hidden} grade(s) hidden from students across {len(hidden_by_assignment)} assignment(s)"
+        + (" (marked *)." if total_hidden else ".")
+    ]
+    if hidden_by_assignment:
+        out.append("")
+        out.append("Assignments with grades hidden from students:")
+        for a in assignments:
+            aid = str(a.get("id"))
+            if aid in hidden_by_assignment:
+                graded = sum(
+                    1 for uid in students
+                    if (s := cells.get((uid, aid))) and (s.get("score") is not None or s.get("excused"))
+                )
+                out.append(
+                    f"- {a.get('name')} (id {aid}): {hidden_by_assignment[aid]} hidden of {graded} graded"
+                    + (" — manual post policy" if a.get("post_manually") else "")
+                )
+
+    if hidden_only and not total_hidden:
+        out.append("\nNo hidden grades — students can see every grade in this course.")
+        return "\n".join(out)
+
+    def sort_key(item):
+        e = item[1]
+        return ((e.get("user") or {}).get("sortable_name") or "").lower()
+
+    for uid, e in sorted(students.items(), key=sort_key):
+        name = (e.get("user") or {}).get("name") or f"user {uid}"
+        g = e.get("grades") or {}
+        entries = []
+        for a in assignments:
+            aid = str(a.get("id"))
+            sub = cells.get((uid, aid))
+            if hidden_only and not (sub and _is_hidden(sub)):
+                continue
+            entries.append(f"{a.get('name')}: {_cell(sub, a.get('points_possible'))}")
+        if hidden_only and not entries:
+            continue
+        sees = _grade_pair(g.get("current_grade"), g.get("current_score"))
+        header = f"{name} (user_id {uid}): student sees {sees}"
+        if "unposted_current_score" in g:
+            header += f" | with hidden grades {_grade_pair(g.get('unposted_current_grade'), g.get('unposted_current_score'))}"
+        out.append("")
+        out.append(header)
+        out.append("  " + ("; ".join(entries) if entries else "no assignments"))
+
+    if any(getattr(x, "truncated", False) for x in (enrollments, assignments, subs)):
+        out.append("\n(Note: some lists were truncated by pagination limits; the gradebook may be partial.)")
     return "\n".join(out)

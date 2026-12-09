@@ -143,3 +143,120 @@ def test_pts_formatting():
     assert analytics._pts(8.5) == "8.5"
     assert analytics._pts(None) == "?"
     assert analytics._pts("A") == "A"
+
+
+# --- hidden (unposted) grades -------------------------------------------------
+
+def test_student_grades_flags_hidden_grades(monkeypatch):
+    hidden_sub = dict(SUBS[1], posted_at=None)
+    posted_sub = dict(SUBS[0], posted_at="2026-09-11T00:00:00Z")
+    enrollment = dict(ENROLLMENT, grades=dict(
+        ENROLLMENT["grades"], unposted_current_grade="B", unposted_current_score=81.0,
+        unposted_final_grade="D", unposted_final_score=60.0))
+
+    async def fake_paginated(path, params=None, max_pages=20):
+        if path.endswith("/students/submissions"):
+            return [hidden_sub, posted_sub, SUBS[3]]
+        if path == "/courses/100/enrollments":
+            return [enrollment]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(analytics, "canvas_paginated", fake_paginated)
+    out = asyncio.run(analytics.get_student_grades(100, 42))
+    assert "Including grades hidden from the student: current B (81%) | final D (60%)" in out
+    draft1 = next(l for l in out.splitlines() if l.startswith("- Draft 1"))
+    assert "HIDDEN from student" in draft1
+    draft2 = next(l for l in out.splitlines() if l.startswith("- Draft 2"))
+    assert "HIDDEN" not in draft2
+    assert "1 grade(s) hidden from the student" in out
+
+
+def test_student_grades_omits_unposted_line_when_equal(monkeypatch):
+    enrollment = dict(ENROLLMENT, grades=dict(
+        ENROLLMENT["grades"], unposted_current_grade="C", unposted_current_score=72.5,
+        unposted_final_grade="F", unposted_final_score=41.0))
+
+    async def fake_paginated(path, params=None, max_pages=20):
+        if path.endswith("/students/submissions"):
+            return []
+        return [enrollment]
+
+    monkeypatch.setattr(analytics, "canvas_paginated", fake_paginated)
+    out = asyncio.run(analytics.get_student_grades(100, 42))
+    assert "hidden from the student" not in out
+
+
+def _gradebook_install(monkeypatch):
+    enrollments = [
+        {"user_id": 1, "user": {"name": "Ann Able", "sortable_name": "Able, Ann"},
+         "grades": {"current_grade": "A", "current_score": 95.0,
+                    "unposted_current_grade": "B", "unposted_current_score": 85.0}},
+        {"user_id": 2, "user": {"name": "Bo Cole", "sortable_name": "Cole, Bo"},
+         "grades": {"current_grade": "B", "current_score": 88.0,
+                    "unposted_current_grade": "B", "unposted_current_score": 88.0}},
+        {"user_id": 1, "user": {"name": "Ann Able", "sortable_name": "Able, Ann"}, "grades": {}},
+    ]
+    assignments = [
+        {"id": 10, "name": "Essay", "due_at": "2026-10-01T00:00:00Z", "points_possible": 20,
+         "published": True, "post_manually": True},
+        {"id": 11, "name": "Quiz", "due_at": "2026-09-01T00:00:00Z", "points_possible": 10, "published": True},
+        {"id": 12, "name": "Draft", "due_at": None, "points_possible": 5, "published": False},
+    ]
+    subs = [
+        {"assignment_id": 10, "user_id": 1, "score": 14, "workflow_state": "graded", "posted_at": None},
+        {"assignment_id": 10, "user_id": 2, "score": None, "workflow_state": "submitted",
+         "submitted_at": "2026-09-30T00:00:00Z", "posted_at": None},
+        {"assignment_id": 11, "user_id": 1, "score": 10, "workflow_state": "graded",
+         "posted_at": "2026-09-02T00:00:00Z"},
+        {"assignment_id": 11, "user_id": 2, "score": None, "missing": True, "posted_at": None},
+        {"assignment_id": 12, "user_id": 1, "score": 4, "posted_at": None},
+        {"assignment_id": 11, "user_id": 99, "score": 3, "posted_at": None},  # not an active student
+    ]
+
+    async def fake_paginated(path, params=None, max_pages=20):
+        if path == "/courses/100/enrollments":
+            assert params["type[]"] == "StudentEnrollment"
+            return enrollments
+        if path == "/courses/100/assignments":
+            return assignments
+        if path == "/courses/100/students/submissions":
+            assert params["student_ids[]"] == "all"
+            return subs
+        raise AssertionError(path)
+
+    monkeypatch.setattr(analytics, "canvas_paginated", fake_paginated)
+
+
+def test_gradebook_shows_hidden_grades(monkeypatch):
+    _gradebook_install(monkeypatch)
+    out = asyncio.run(analytics.get_gradebook(100))
+    assert "2 active student(s), 2 published assignment(s). 1 grade(s) hidden" in out
+    assert "- Essay (id 10): 1 hidden of 1 graded — manual post policy" in out
+    lines = out.splitlines()
+    ann = lines.index("Ann Able (user_id 1): student sees A (95%) | with hidden grades B (85%)")
+    assert lines[ann + 1] == "  Quiz: 10/10; Essay: 14/20*"
+    bo = lines.index("Bo Cole (user_id 2): student sees B (88%) | with hidden grades B (88%)")
+    assert lines[bo + 1] == "  Quiz: missing; Essay: ungraded"
+    assert ann < bo
+    assert "Draft" not in out
+
+
+def test_gradebook_hidden_only_and_unpublished(monkeypatch):
+    _gradebook_install(monkeypatch)
+    out = asyncio.run(analytics.get_gradebook(100, hidden_only=True, include_unpublished=True))
+    assert "Ann Able" in out and "Bo Cole" not in out
+    ann_line = out.splitlines()[out.splitlines().index(next(l for l in out.splitlines() if l.startswith("Ann Able"))) + 1]
+    assert ann_line == "  Essay: 14/20*; Draft: 4/5*"
+
+
+def test_gradebook_hidden_only_none(monkeypatch):
+    async def fake_paginated(path, params=None, max_pages=20):
+        if path.endswith("/enrollments"):
+            return [{"user_id": 1, "user": {"name": "A"}, "grades": {}}]
+        if path.endswith("/assignments"):
+            return [{"id": 1, "name": "Q", "points_possible": 1, "published": True}]
+        return [{"assignment_id": 1, "user_id": 1, "score": 1, "posted_at": "2026-01-01T00:00:00Z"}]
+
+    monkeypatch.setattr(analytics, "canvas_paginated", fake_paginated)
+    out = asyncio.run(analytics.get_gradebook(100, hidden_only=True))
+    assert "No hidden grades" in out

@@ -157,6 +157,7 @@ READ_TOOLS = [
     analytics.get_assignment_analytics,
     analytics.get_student_analytics,
     analytics.get_student_grades,
+    analytics.get_gradebook,
 ]
 
 WRITE_TOOLS = [

@@ -54,7 +54,8 @@ async def get_assignment_details(course_identifier: Union[str, int], assignment_
 
 
 async def list_submissions(course_identifier: Union[str, int], assignment_id: Union[str, int]) -> str:
-    """List submissions for an assignment with grade/submission status."""
+    """List submissions for an assignment with grade/submission status. Shows every
+    score, including grades hidden from students (flagged HIDDEN — not posted yet)."""
     course_id = await get_course_id(course_identifier)
     subs = await canvas_paginated(
         f"/courses/{course_id}/assignments/{assignment_id}/submissions",
@@ -72,6 +73,10 @@ async def list_submissions(course_identifier: Union[str, int], assignment_id: Un
             flags.append("LATE")
         if s.get("excused"):
             flags.append("EXCUSED")
+        if "posted_at" in s and not s.get("posted_at") and (
+            s.get("score") is not None or s.get("grade") or s.get("excused")
+        ):
+            flags.append("HIDDEN from student")
         flag_str = f" [{', '.join(flags)}]" if flags else ""
         lines.append(
             f"- {user.get('name', 'Unknown')} (user_id={s.get('user_id')}): "
