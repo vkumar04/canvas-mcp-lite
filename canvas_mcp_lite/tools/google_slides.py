@@ -24,7 +24,7 @@ from ..google_client import (
 )
 from ..util import format_date
 from .files import _cap_text
-from .google_docs import _char_at, _locate_range, _plan_edit, _preview, _utf16_len
+from .google_docs import _char_at, _check_link_url, _locate_range, _plan_edit, _preview, _utf16_len
 
 GOOGLE_SLIDES_MIME = "application/vnd.google-apps.presentation"
 
@@ -444,6 +444,50 @@ async def update_google_slide_text(presentation_url: str, object_id: str, new_te
     return f"Updated text of '{object_id}' in deck {presentation_id}: {preview or '(cleared)'}"
 
 
+class _PassageNotFound(Exception):
+    """The element or passage isn't in the deck; the message is for the user."""
+
+
+def _locate_in_element(
+    presentation: dict, object_id: str, quote: str, occurrence: int
+) -> tuple[dict, list[dict], tuple[int, int]]:
+    """(request target, Docs-shaped content, text range) for a passage inside one
+    shape or table cell. Raises _PassageNotFound when it can't be located."""
+    target_id, cell = _parse_cell_ref(object_id)
+    element = _find_element(presentation, target_id)
+    if element is None:
+        raise _PassageNotFound(
+            f"No element with id '{target_id}' in this deck. Re-run read_google_slides — "
+            "the deck may have changed since it was last read."
+        )
+    target: dict = {"objectId": target_id}
+    if cell is not None:
+        target["cellLocation"] = cell
+        try:
+            row = element["table"]["tableRows"][cell["rowIndex"]]
+            text = row["tableCells"][cell["columnIndex"]].get("text")
+        except (KeyError, IndexError):
+            raise _PassageNotFound(f"'{object_id}' isn't a valid table cell in this deck.")
+    elif "shape" in element:
+        text = element["shape"].get("text")
+    else:
+        raise _PassageNotFound(
+            f"'{target_id}' is not a text element — for a table cell use '{target_id}:<row>:<col>'."
+        )
+    content = _text_as_doc_content(text)
+    text_range = _locate_range({"body": {"content": content}}, quote, occurrence)
+    if text_range is None:
+        raise _PassageNotFound(
+            (
+                f"That passage isn't in '{object_id}'"
+                if occurrence <= 1
+                else f"'{object_id}' has fewer than {occurrence} occurrences of that passage"
+            )
+            + " — nothing changed. Re-run read_google_slides and quote the text verbatim."
+        )
+    return target, content, text_range
+
+
 async def edit_google_slide_text(
     presentation_url: str, object_id: str, quoted_text: str, new_text: str, occurrence: int = 1
 ) -> str:
@@ -464,36 +508,10 @@ async def edit_google_slide_text(
     if not quote:
         return "quoted_text is empty — nothing changed. Use update_google_slide_text to set a whole box's text."
     object_id = object_id.strip()
-    target_id, cell = _parse_cell_ref(object_id)
     try:
-        element = _find_element(await _get_presentation(presentation_id), target_id)
-        if element is None:
-            return (
-                f"No element with id '{target_id}' in this deck. Re-run read_google_slides — "
-                "the deck may have changed since it was last read."
-            )
-        target: dict = {"objectId": target_id}
-        if cell is not None:
-            target["cellLocation"] = cell
-            try:
-                row = element["table"]["tableRows"][cell["rowIndex"]]
-                text = row["tableCells"][cell["columnIndex"]].get("text")
-            except (KeyError, IndexError):
-                return f"'{object_id}' isn't a valid table cell in this deck."
-        elif "shape" in element:
-            text = element["shape"].get("text")
-        else:
-            return f"'{target_id}' is not a text element — for a table cell use '{target_id}:<row>:<col>'."
-
-        content = _text_as_doc_content(text)
-        text_range = _locate_range({"body": {"content": content}}, quote, occurrence)
-        if text_range is None:
-            return (
-                f"That passage isn't in '{object_id}'"
-                if occurrence <= 1
-                else f"'{object_id}' has fewer than {occurrence} occurrences of that passage"
-            ) + " — nothing changed. Re-run read_google_slides and quote the text verbatim."
-        start, end = text_range
+        target, content, (start, end) = _locate_in_element(
+            await _get_presentation(presentation_id), object_id, quote, occurrence
+        )
         requests = [
             {"insertText": {**target, "insertionIndex": step[1], "text": step[2]}}
             if step[0] == "insert"
@@ -506,6 +524,8 @@ async def edit_google_slide_text(
             for step in _plan_edit(content, start, end, _char_at(content, start), new_text)
         ]
         await _batch_update(presentation_id, requests)
+    except _PassageNotFound as exc:
+        return str(exc)
     except GoogleConfigError as exc:
         return str(exc)
     except GoogleAPIError as exc:
@@ -513,6 +533,51 @@ async def edit_google_slide_text(
     if new_text:
         return f"Edited '{object_id}' in deck {presentation_id}: replaced \"{_preview(quote)}\" with \"{_preview(new_text)}\"."
     return f"Edited '{object_id}' in deck {presentation_id}: deleted \"{_preview(quote)}\"."
+
+
+async def link_text_in_google_slides(
+    presentation_url: str, object_id: str, quoted_text: str, url: str, occurrence: int = 1
+) -> str:
+    """Turn text already in a Google Slides text box, title, or table cell into a
+    clickable hyperlink. object_id comes from read_google_slides (table cell:
+    'tableId:row:col'); quoted_text is the words to link (set occurrence if they
+    repeat in that box); url is the full address (https://... or mailto:...).
+    Text that is already linked is pointed at the new url; an empty url REMOVES
+    the link and keeps the text. To add a NEW link, first put its wording on the
+    slide with edit_google_slide_text, update_google_slide_text, or
+    add_google_slide, then call this on those words. Requires Editor access."""
+    try:
+        presentation_id = _extract_id(presentation_url)
+    except ValueError as exc:
+        return str(exc)
+    object_id, quote, url = object_id.strip(), quoted_text.strip(), url.strip()
+    if not quote:
+        return "quoted_text is empty — pass the words on the slide that should be linked."
+    if problem := _check_link_url(url):
+        return problem
+    try:
+        target, _, (start, end) = _locate_in_element(
+            await _get_presentation(presentation_id), object_id, quote, occurrence
+        )
+        request = {
+            "updateTextStyle": {
+                **target,
+                "textRange": {"type": "FIXED_RANGE", "startIndex": start, "endIndex": end},
+                # Naming "link" in fields while leaving it unset clears it.
+                "style": {"link": {"url": url}} if url else {},
+                "fields": "link",
+            }
+        }
+        await _batch_update(presentation_id, [request])
+    except _PassageNotFound as exc:
+        return str(exc)
+    except GoogleConfigError as exc:
+        return str(exc)
+    except GoogleAPIError as exc:
+        return await _explain_api_error(exc, presentation_id)
+    if url:
+        return f"Linked \"{_preview(quote)}\" to {url} in '{object_id}' of deck {presentation_id}."
+    return f"Removed the link from \"{_preview(quote)}\" in '{object_id}' of deck {presentation_id}."
 
 
 async def replace_text_in_google_slides(

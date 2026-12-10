@@ -479,3 +479,40 @@ def test_edit_slide_text_drops_markers_only_inside_real_bullets(monkeypatch):
     assert requests[1]["insertText"]["text"] == "Debatable\nClear"
     (requests,), _ = _edit(monkeypatch, "t1", "claim", "- claim")
     assert requests[1]["insertText"]["text"] == "- claim"
+
+
+def _link(monkeypatch, *args, **kwargs):
+    calls = _fake(monkeypatch)
+    result = asyncio.run(google_slides.link_text_in_google_slides(SLIDES_URL, *args, **kwargs))
+    return _batch_requests(calls), result
+
+
+def test_link_slide_text_in_box_and_cell(monkeypatch):
+    (requests,), result = _link(monkeypatch, "t1", "claim", "https://example.edu")
+    assert requests == [
+        {
+            "updateTextStyle": {
+                "objectId": "t1",
+                "textRange": _fixed(10, 15),
+                "style": {"link": {"url": "https://example.edu"}},
+                "fields": "link",
+            }
+        }
+    ]
+    assert "Linked" in result
+
+    ((request,),), result = _link(monkeypatch, "tbl1:0:0", "Claim", "")
+    assert request["updateTextStyle"]["cellLocation"] == {"rowIndex": 0, "columnIndex": 0}
+    assert request["updateTextStyle"]["style"] == {}
+    assert "Removed the link" in result
+
+
+def test_link_slide_text_changes_nothing_on_bad_input(monkeypatch):
+    for args, message in [
+        (("t1", "claim", "example.edu"), "isn't a complete link"),
+        (("t1", "missing", "https://example.edu"), "isn't in 't1'"),
+        (("nope", "claim", "https://example.edu"), "No element"),
+    ]:
+        batches, result = _link(monkeypatch, *args)
+        assert message in result
+        assert not batches

@@ -561,3 +561,43 @@ def test_delete_keeps_newline_before_table_and_rejects_cross_cell_ranges():
     assert google_docs._shared_container(content, 9, 15) is None  # cell to cell
     assert google_docs._shared_container(content, 1, 11) is None  # body into a cell
     assert google_docs._shared_container(content, 1, 21) is content  # whole table inside
+
+
+def test_link_text_sets_and_removes_link(monkeypatch):
+    calls = _edit_harness(monkeypatch, "Hi 😄 see the syllabus. The syllabus.\n")
+    result = asyncio.run(
+        google_docs.link_text_in_google_doc(DOC_ID, "the syllabus", " https://example.edu/s ", occurrence=2)
+    )
+    (requests,) = _batch(calls)
+    assert requests == [
+        {
+            "updateTextStyle": {
+                "range": {"startIndex": 25, "endIndex": 37},
+                "textStyle": {"link": {"url": "https://example.edu/s"}},
+                "fields": "link",
+            }
+        }
+    ]
+    assert "Linked" in result
+
+    calls = _edit_harness(monkeypatch, "See the syllabus.\n")
+    result = asyncio.run(google_docs.link_text_in_google_doc(DOC_ID, "the syllabus", ""))
+    ((request,),) = _batch(calls)
+    assert request["updateTextStyle"]["textStyle"] == {}
+    assert request["updateTextStyle"]["fields"] == "link"
+    assert "Removed the link" in result
+
+
+@pytest.mark.parametrize(
+    "quote, url, message",
+    [
+        ("syllabus", "example.edu/s", "isn't a complete link"),
+        ("syllabus", "javascript:alert(1)", "isn't a complete link"),
+        ("", "https://example.edu", "quoted_text is empty"),
+        ("missing", "https://example.edu", "isn't in the document"),
+    ],
+)
+def test_link_text_changes_nothing_on_bad_input(monkeypatch, quote, url, message):
+    calls = _edit_harness(monkeypatch, "See the syllabus.\n")
+    assert message in asyncio.run(google_docs.link_text_in_google_doc(DOC_ID, quote, url))
+    assert not _batch(calls)

@@ -902,7 +902,8 @@ async def insert_text_in_google_doc(
     end-of-paper note or a new section). With anchor_text, the text goes
     immediately after (position="after", default) or before ("before") that
     passage — include a leading/trailing newline in text to start a new
-    paragraph. Inserted text takes the formatting of the surrounding text.
+    paragraph. Inserted text takes the formatting of the surrounding text and is
+    plain text (no markdown); use link_text_in_google_doc to hyperlink words in it.
     Needs Editor access; this is a direct edit, not a suggestion or comment."""
     try:
         doc_id = extract_doc_id(doc_url)
@@ -939,6 +940,54 @@ async def insert_text_in_google_doc(
     if anchor:
         return f'Inserted "{_preview(text)}" {where} "{_preview(anchor)}" in doc {doc_id}.'
     return f'Appended "{_preview(text)}" to the end of doc {doc_id}.'
+
+
+def _check_link_url(url: str) -> str:
+    """Why a URL can't be used as a hyperlink, or "" when it's fine (or empty,
+    which removes a link)."""
+    if not url or re.fullmatch(r"(?:https?://[^\s/]\S*|mailto:\S+@\S+)", url, re.IGNORECASE):
+        return ""
+    return f"'{url}' isn't a complete link — pass the full address starting with https:// (or mailto:). Nothing changed."
+
+
+async def link_text_in_google_doc(doc_url: str, quoted_text: str, url: str, occurrence: int = 1) -> str:
+    """Turn text already in a Google Doc into a clickable hyperlink, as the
+    connected account. quoted_text is the exact words to link (matched loosely
+    on whitespace, smart quotes, and case; set occurrence if they repeat); url
+    is the full address (https://... or mailto:...). Text that is already linked
+    is pointed at the new url; an empty url REMOVES the link and keeps the text.
+    To add a NEW link, first add its wording with insert_text_in_google_doc or
+    edit_google_doc_text, then call this on those words — prefer descriptive
+    words over a bare URL. Needs Editor access; direct edit, not a suggestion."""
+    try:
+        doc_id = extract_doc_id(doc_url)
+    except ValueError as exc:
+        return str(exc)
+    quote, url = quoted_text.strip(), url.strip()
+    if not quote:
+        return "quoted_text is empty — pass the words in the doc that should be linked."
+    if problem := _check_link_url(url):
+        return problem
+    try:
+        text_range, problem = _locate_span(await _load_document(doc_id), quote, "", occurrence)
+        if text_range is None:
+            return f"{problem} — nothing changed. Re-read it with read_google_doc and quote the text verbatim."
+        request = {
+            "updateTextStyle": {
+                "range": {"startIndex": text_range[0], "endIndex": text_range[1]},
+                # Naming "link" in fields while leaving it unset clears it.
+                "textStyle": {"link": {"url": url}} if url else {},
+                "fields": "link",
+            }
+        }
+        await google_request("POST", DOCS_BATCH.format(doc_id=doc_id), json_body={"requests": [request]})
+    except GoogleConfigError as exc:
+        return str(exc)
+    except GoogleAPIError as exc:
+        return await _explain_api_error(exc, doc_id)
+    if url:
+        return f'Linked "{_preview(quote)}" to {url} in doc {doc_id}.'
+    return f'Removed the link from "{_preview(quote)}" in doc {doc_id}.'
 
 
 async def replace_text_in_google_doc(doc_url: str, find: str, replace: str, match_case: bool = True) -> str:
