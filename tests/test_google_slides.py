@@ -392,3 +392,90 @@ def test_permission_error_names_connected_account(monkeypatch):
     monkeypatch.setattr(google_slides, "connected_account_email", fake_email)
     result = asyncio.run(google_slides.read_google_slides(SLIDES_URL))
     assert "hayley@example.edu" in result and "Slides API" in result
+
+
+# --- Passage edits and element deletion ------------------------------------------
+
+
+def _edit(monkeypatch, *args, **kwargs):
+    calls = _fake(monkeypatch)
+    result = asyncio.run(google_slides.edit_google_slide_text(SLIDES_URL, *args, **kwargs))
+    return _batch_requests(calls), result
+
+
+def _fixed(start, end):
+    return {"type": "FIXED_RANGE", "startIndex": start, "endIndex": end}
+
+
+def test_edit_slide_text_replaces_passage_in_place(monkeypatch):
+    (requests,), result = _edit(monkeypatch, "t1", "claim", "thesis")
+    assert requests == [
+        {"deleteText": {"objectId": "t1", "textRange": _fixed(11, 15)}},
+        {"insertText": {"objectId": "t1", "insertionIndex": 11, "text": "thesis"}},
+        {"deleteText": {"objectId": "t1", "textRange": _fixed(10, 11)}},
+    ]
+    assert "replaced" in result
+
+
+def test_edit_slide_text_deletes_bullets_without_leaving_gaps(monkeypatch):
+    # "Arguable\nSpecific\n": first bullet takes its newline, last takes the one before.
+    (requests,), _ = _edit(monkeypatch, "b1", "- Arguable", "")
+    assert requests == [{"deleteText": {"objectId": "b1", "textRange": _fixed(0, 9)}}]
+    (requests,), _ = _edit(monkeypatch, "b1", "Specific", "")
+    assert requests == [{"deleteText": {"objectId": "b1", "textRange": _fixed(8, 17)}}]
+    (requests,), _ = _edit(monkeypatch, "b1", "- Arguable\n- Specific", "")
+    assert requests == [{"deleteText": {"objectId": "b1", "textRange": _fixed(0, 17)}}]
+
+
+def test_edit_slide_text_table_cell(monkeypatch):
+    (requests,), _ = _edit(monkeypatch, "tbl1:0:0", "Claim", "")
+    assert requests == [
+        {
+            "deleteText": {
+                "objectId": "tbl1",
+                "cellLocation": {"rowIndex": 0, "columnIndex": 0},
+                "textRange": _fixed(0, 5),
+            }
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "object_id, quote, message",
+    [
+        ("t1", "nope", "isn't in 't1'"),
+        ("t1", " ", "empty"),
+        ("empty1", "x", "isn't in"),
+        ("img1", "x", "not a text element"),
+        ("tbl1:5:0", "x", "isn't a valid table cell"),
+        ("gone", "x", "No element"),
+    ],
+)
+def test_edit_slide_text_changes_nothing_on_bad_input(monkeypatch, object_id, quote, message):
+    batches, result = _edit(monkeypatch, object_id, quote, "y")
+    assert message in result
+    assert not batches
+
+
+def test_delete_slide_element(monkeypatch):
+    calls = _fake(monkeypatch)
+    result = asyncio.run(google_slides.delete_google_slide_element(SLIDES_URL, "img1"))
+    assert _batch_requests(calls) == [[{"deleteObject": {"objectId": "img1"}}]]
+    assert "Toulmin diagram" in result
+
+    calls.clear()
+    for object_id, message in [
+        ("s1", "delete_google_slide"),
+        ("n1", "No element"),  # speaker notes shape
+        ("tbl1:0:0", "single table cell"),
+        ("gone", "No element"),
+    ]:
+        assert message in asyncio.run(google_slides.delete_google_slide_element(SLIDES_URL, object_id))
+    assert not _batch_requests(calls)
+
+
+def test_edit_slide_text_drops_markers_only_inside_real_bullets(monkeypatch):
+    (requests,), _ = _edit(monkeypatch, "b1", "- Arguable", "- Debatable\n- Clear")
+    assert requests[1]["insertText"]["text"] == "Debatable\nClear"
+    (requests,), _ = _edit(monkeypatch, "t1", "claim", "- claim")
+    assert requests[1]["insertText"]["text"] == "- claim"

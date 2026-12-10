@@ -24,6 +24,7 @@ from ..google_client import (
 )
 from ..util import format_date
 from .files import _cap_text
+from .google_docs import _char_at, _locate_range, _plan_edit, _preview, _utf16_len
 
 GOOGLE_SLIDES_MIME = "application/vnd.google-apps.presentation"
 
@@ -345,6 +346,33 @@ def _element_has_text(element: Optional[dict], cell: Optional[dict]) -> bool:
     return bool(_paragraphs((element.get("shape") or {}).get("text")))
 
 
+def _text_as_doc_content(text: Optional[dict]) -> list[dict]:
+    """A Slides text body in the Docs API's paragraph shape (same UTF-16 indices),
+    so passage matching and edit planning are shared with the Docs tools."""
+    content: list[dict] = []
+    position = 0
+    for element in (text or {}).get("textElements") or []:
+        if "paragraphMarker" in element:
+            marker = element["paragraphMarker"] or {}
+            paragraph: dict = {"elements": [], "paragraphStyle": marker.get("style") or {}}
+            if marker.get("bullet") is not None:
+                paragraph["bullet"] = marker["bullet"]
+            content.append({"startIndex": position, "endIndex": position, "paragraph": paragraph})
+            continue
+        run = element.get("textRun")
+        value = (run or element.get("autoText") or {}).get("content", "")
+        start = element.get("startIndex", position)
+        position = element.get("endIndex", start + _utf16_len(value))
+        if not content:
+            content.append({"startIndex": start, "paragraph": {"elements": []}})
+        item: dict = {"startIndex": start, "endIndex": position}
+        # Auto text (slide numbers) isn't literal text: matched around, never in.
+        item.update({"textRun": run} if run else {"autoText": {}})
+        content[-1]["paragraph"]["elements"].append(item)
+        content[-1]["endIndex"] = position
+    return content
+
+
 def _set_text_requests(
     object_id: str, new_text: str, *, has_text: bool, cell: Optional[dict] = None
 ) -> list[dict]:
@@ -378,7 +406,8 @@ async def update_google_slide_text(presentation_url: str, object_id: str, new_te
     Google Slides deck — the deck is edited in place, not copied. Get object_id
     from read_google_slides (for a table cell use 'tableId:row:col'). Lines
     that all start with '- ' become a bullet list; otherwise the text keeps the
-    box's existing formatting. Keep replacement text about the same length as
+    box's existing formatting. To change or delete only part of the box, use
+    edit_google_slide_text. Keep replacement text about the same length as
     the original so it still fits the box. Empty new_text clears the box.
     Requires Editor access on the deck."""
     try:
@@ -413,6 +442,77 @@ async def update_google_slide_text(presentation_url: str, object_id: str, new_te
     if len(preview) > 80:
         preview = preview[:77] + "..."
     return f"Updated text of '{object_id}' in deck {presentation_id}: {preview or '(cleared)'}"
+
+
+async def edit_google_slide_text(
+    presentation_url: str, object_id: str, quoted_text: str, new_text: str, occurrence: int = 1
+) -> str:
+    """Delete or replace one passage inside a text box, title, or table cell of a
+    Google Slides deck, leaving the rest of the box and its formatting alone.
+    object_id comes from read_google_slides (table cell: 'tableId:row:col');
+    quoted_text is the passage (a word, sentence, or whole bullets; set
+    occurrence if it repeats in that box). new_text takes the formatting of the
+    passage it replaces; empty new_text DELETES it, and deleting a whole bullet
+    closes the gap. Use update_google_slide_text to rewrite the entire box,
+    replace_text_in_google_slides to change a phrase across the deck, and
+    delete_google_slide_element to remove the box itself. Requires Editor access."""
+    try:
+        presentation_id = _extract_id(presentation_url)
+    except ValueError as exc:
+        return str(exc)
+    quote = quoted_text.strip()
+    if not quote:
+        return "quoted_text is empty — nothing changed. Use update_google_slide_text to set a whole box's text."
+    object_id = object_id.strip()
+    target_id, cell = _parse_cell_ref(object_id)
+    try:
+        element = _find_element(await _get_presentation(presentation_id), target_id)
+        if element is None:
+            return (
+                f"No element with id '{target_id}' in this deck. Re-run read_google_slides — "
+                "the deck may have changed since it was last read."
+            )
+        target: dict = {"objectId": target_id}
+        if cell is not None:
+            target["cellLocation"] = cell
+            try:
+                row = element["table"]["tableRows"][cell["rowIndex"]]
+                text = row["tableCells"][cell["columnIndex"]].get("text")
+            except (KeyError, IndexError):
+                return f"'{object_id}' isn't a valid table cell in this deck."
+        elif "shape" in element:
+            text = element["shape"].get("text")
+        else:
+            return f"'{target_id}' is not a text element — for a table cell use '{target_id}:<row>:<col>'."
+
+        content = _text_as_doc_content(text)
+        text_range = _locate_range({"body": {"content": content}}, quote, occurrence)
+        if text_range is None:
+            return (
+                f"That passage isn't in '{object_id}'"
+                if occurrence <= 1
+                else f"'{object_id}' has fewer than {occurrence} occurrences of that passage"
+            ) + " — nothing changed. Re-run read_google_slides and quote the text verbatim."
+        start, end = text_range
+        requests = [
+            {"insertText": {**target, "insertionIndex": step[1], "text": step[2]}}
+            if step[0] == "insert"
+            else {
+                "deleteText": {
+                    **target,
+                    "textRange": {"type": "FIXED_RANGE", "startIndex": step[1], "endIndex": step[2]},
+                }
+            }
+            for step in _plan_edit(content, start, end, _char_at(content, start), new_text)
+        ]
+        await _batch_update(presentation_id, requests)
+    except GoogleConfigError as exc:
+        return str(exc)
+    except GoogleAPIError as exc:
+        return await _explain_api_error(exc, presentation_id)
+    if new_text:
+        return f"Edited '{object_id}' in deck {presentation_id}: replaced \"{_preview(quote)}\" with \"{_preview(new_text)}\"."
+    return f"Edited '{object_id}' in deck {presentation_id}: deleted \"{_preview(quote)}\"."
 
 
 async def replace_text_in_google_slides(
@@ -618,6 +718,42 @@ async def delete_google_slide(presentation_url: str, slide_id: str) -> str:
     except GoogleAPIError as exc:
         return await _explain_api_error(exc, presentation_id)
     return f"Deleted slide '{slide_id}' from deck {presentation_id}."
+
+
+async def delete_google_slide_element(presentation_url: str, object_id: str) -> str:
+    """Permanently remove one element — a text box, image, table, video, chart, or
+    group — from a slide (recoverable only through the deck's version history in
+    the Slides UI). object_id comes from read_google_slides. To delete just some
+    of the text in a box use edit_google_slide_text; to delete the whole slide
+    use delete_google_slide."""
+    try:
+        presentation_id = _extract_id(presentation_url)
+    except ValueError as exc:
+        return str(exc)
+    target_id, cell = _parse_cell_ref(object_id.strip())
+    if cell is not None:
+        return (
+            "A single table cell can't be removed. Clear it with update_google_slide_text (empty "
+            f"new_text), or pass '{target_id}' to delete the whole table."
+        )
+    try:
+        presentation = await _get_presentation(presentation_id)
+        slides = presentation.get("slides") or []
+        if any(s.get("objectId") == target_id for s in slides):
+            return f"'{target_id}' is a whole slide, not an element — use delete_google_slide to remove it."
+        # Search slide elements only: the speaker-notes shape can't be deleted.
+        on_slides = {"slides": [{"pageElements": s.get("pageElements")} for s in slides]}
+        element = _find_element(on_slides, target_id)
+        if element is None:
+            return f"No element with id '{target_id}' on any slide — nothing deleted. Re-run read_google_slides."
+        await _batch_update(presentation_id, [{"deleteObject": {"objectId": target_id}}])
+    except GoogleConfigError as exc:
+        return str(exc)
+    except GoogleAPIError as exc:
+        return await _explain_api_error(exc, presentation_id)
+    described: list[str] = []
+    _describe_element(element, described)
+    return f"Deleted from deck {presentation_id}: {_preview(' '.join(described), 160) or target_id}"
 
 
 # --- Creating decks -----------------------------------------------------------

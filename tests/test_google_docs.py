@@ -416,8 +416,9 @@ def test_edit_text_deletes_range_then_inserts(monkeypatch):
     assert "replaced" in result
     (requests,) = _batch(calls)
     assert requests == [
-        {"deleteContentRange": {"range": {"startIndex": 5, "endIndex": 19}}},
-        {"insertText": {"text": "argument is strong", "location": {"index": 5}}},
+        {"deleteContentRange": {"range": {"startIndex": 6, "endIndex": 19}}},
+        {"insertText": {"text": "argument is strong", "location": {"index": 6}}},
+        {"deleteContentRange": {"range": {"startIndex": 5, "endIndex": 6}}},
     ]
 
 
@@ -485,3 +486,78 @@ def test_replace_text_reports_count(monkeypatch):
         "replaceText": "the",
     }
     assert not any(c[0] == "GET" for c in calls)  # no document read needed
+
+
+def _apply(text, requests, base=1):
+    """Run delete/insert requests against plain text laid out from index `base`."""
+    units = text.encode("utf-16-le")
+    for request in requests:
+        if "insertText" in request:
+            body = request["insertText"]
+            at = 2 * (body.get("location", {}).get("index", body.get("insertionIndex")) - base)
+            units = units[:at] + body["text"].encode("utf-16-le") + units[at:]
+        else:
+            body = request.get("deleteContentRange", {}).get("range") or request["deleteText"]["textRange"]
+            units = units[: 2 * (body["startIndex"] - base)] + units[2 * (body["endIndex"] - base) :]
+    return units.decode("utf-16-le")
+
+
+def _edited(monkeypatch, paragraphs, *args, **kwargs):
+    calls = _edit_harness(monkeypatch, *paragraphs)
+    result = asyncio.run(google_docs.edit_google_doc_text(DOC_ID, *args, **kwargs))
+    (requests,) = _batch(calls)
+    return _apply("".join(paragraphs), requests), result
+
+
+@pytest.mark.parametrize(
+    "quote, new, expected",
+    [
+        ("Two.", "", "One.\nThree.\n"),  # middle paragraph: no blank line left
+        ("Three.", "", "One.\nTwo.\n"),  # final newline is undeletable, so the previous one goes
+        ("* Two.\n* Three.", "", "One.\n"),  # export-style list markers
+        ("wo", "", "One.\nT.\nThree.\n"),  # partial: paragraph stays
+        ("Two.\nThree.", "New.", "One.\nNew.\n"),
+        ("T", "X", "One.\nXwo.\nThree.\n"),  # single character
+    ],
+)
+def test_edit_text_results(monkeypatch, quote, new, expected):
+    text, _ = _edited(monkeypatch, ["One.\n", "Two.\n", "Three.\n"], quote, new)
+    assert text == expected
+
+
+def test_edit_text_replaces_passage_starting_with_emoji(monkeypatch):
+    text, _ = _edited(monkeypatch, ["Hi 😄 there.\n"], "😄 there", "you")
+    assert text == "Hi you.\n"
+
+
+def test_edit_text_through_text_spans_a_section(monkeypatch):
+    paragraphs = ["End note.\n", "Old policy\n", "Detail.\n", "End note.\n", "Keep.\n"]
+    text, result = _edited(monkeypatch, paragraphs, "Old policy", "", through_text="End note.")
+    assert text == "End note.\nKeep.\n"  # the earlier "End note." is not the end point
+    assert 'through "End note."' in result
+
+    calls = _edit_harness(monkeypatch, *paragraphs)
+    result = asyncio.run(google_docs.edit_google_doc_text(DOC_ID, "Keep.", "", through_text="Detail."))
+    assert "doesn't appear after" in result
+    assert not _batch(calls)
+
+
+def test_delete_last_paragraph_keeps_differently_styled_neighbor():
+    content = _document("Heading\n", "Body.\n")["body"]["content"]
+    content[1]["paragraph"]["paragraphStyle"] = {"namedStyleType": "HEADING_1"}
+    assert google_docs._widen_to_paragraphs(content, 9, 14) == (9, 14)
+
+
+def test_delete_keeps_newline_before_table_and_rejects_cross_cell_ranges():
+    def para(start, text):
+        run = {"startIndex": start, "endIndex": start + len(text), "textRun": {"content": text}}
+        return {"startIndex": start, "endIndex": start + len(text), "paragraph": {"elements": [run]}}
+
+    cells = [{"content": [para(9, "aa\n")]}, {"content": [para(13, "bb\n")]}]
+    table = {"startIndex": 7, "endIndex": 16, "table": {"tableRows": [{"tableCells": cells}]}}
+    content = [para(1, "Intro\n"), table, para(16, "Outro\n")]
+    assert google_docs._widen_to_paragraphs(content, 1, 6) == (1, 6)
+    assert google_docs._shared_container(content, 9, 11) is cells[0]["content"]
+    assert google_docs._shared_container(content, 9, 15) is None  # cell to cell
+    assert google_docs._shared_container(content, 1, 11) is None  # body into a cell
+    assert google_docs._shared_container(content, 1, 21) is content  # whole table inside

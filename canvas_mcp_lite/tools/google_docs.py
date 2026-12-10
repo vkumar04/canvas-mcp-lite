@@ -512,9 +512,25 @@ def _normalize(text: str) -> tuple[str, list[int]]:
     return "".join(chars), index_map
 
 
+# The text/plain export prefixes list items with "* " or "1. ", but those markers
+# are paragraph formatting, not text in the doc, so a quote that includes them
+# never matches literally.
+_LIST_MARKER = re.compile(r"(?m)^[ \t]*(?:[*\-\u2022\u25cf\u25cb\u25a0]|\d{1,3}[.)]|[A-Za-z][.)]|[ivxIVX]{1,5}[.)])[ \t]+")
+
+
 def _locate_range(document: dict, quoted_text: str, occurrence: int = 1):
     """Docs API (startIndex, endIndex) for the Nth occurrence of quoted_text, or
-    None when it isn't in the document body."""
+    None when it isn't in the document body. Retries without list markers when
+    the quote as given isn't there at all."""
+    found = _locate_literal(document, quoted_text, occurrence)
+    if found is None:
+        unmarked = _LIST_MARKER.sub("", quoted_text)
+        if unmarked != quoted_text and _locate_literal(document, quoted_text) is None:
+            found = _locate_literal(document, unmarked, occurrence)
+    return found
+
+
+def _locate_literal(document: dict, quoted_text: str, occurrence: int = 1):
     runs = _iter_text_runs((document.get("body") or {}).get("content"))
     if not runs:
         return None
@@ -687,45 +703,195 @@ def _preview(text: str, limit: int = 80) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
 
 
+def _locate_span(document: dict, quote: str, through: str, occurrence: int = 1):
+    """(range, problem) from the start of quote to the end of the first `through`
+    passage that follows it (or just quote's own range when through is empty)."""
+    first = _locate_range(document, quote, occurrence)
+    if first is None:
+        return None, (
+            "That exact passage isn't in the document"
+            if occurrence <= 1
+            else f"The document has fewer than {occurrence} occurrences of that passage"
+        )
+    if not through:
+        return first, ""
+    nth = 1
+    while (last := _locate_range(document, through, nth)) is not None:
+        if last[0] >= first[0] and last[1] >= first[1]:
+            return (first[0], last[1]), ""
+        nth += 1
+    return None, "The through_text passage doesn't appear after quoted_text in the document"
+
+
+def _shared_container(content: list, start: int, end: int):
+    """The content list (body, or one table cell) holding the whole range, or
+    None when the range starts or stops partway through a table — Docs rejects
+    deletes that cut across cell boundaries."""
+    for element in content:
+        nested = [
+            cell.get("content") or []
+            for row in (element.get("table") or {}).get("tableRows") or []
+            for cell in row.get("tableCells") or []
+        ]
+        nested.append((element.get("tableOfContents") or {}).get("content") or [])
+        for inner in nested:
+            if not inner:
+                continue
+            low, high = inner[0].get("startIndex", 0), inner[-1].get("endIndex", 0)
+            has_start, has_end = low <= start < high, low < end <= high
+            if has_start and has_end:
+                return _shared_container(inner, start, end)
+            if has_start or has_end:
+                return None
+    return content
+
+
+def _blank_between(paragraph_element: dict, low: int, high: int) -> bool:
+    """True when [low, high) of a paragraph holds only whitespace text (an image
+    or footnote reference there counts as content)."""
+    for item in paragraph_element["paragraph"].get("elements") or []:
+        start, end = item.get("startIndex", 0), item.get("endIndex", 0)
+        if end <= low or start >= high:
+            continue
+        if "textRun" not in item:
+            return False
+        units = item["textRun"].get("content", "").encode("utf-16-le")
+        piece = units[2 * max(low - start, 0) : 2 * max(high - start, 0)]
+        if piece.decode("utf-16-le", "ignore").strip():
+            return False
+    return True
+
+
+def _paragraph_format(element: dict) -> tuple:
+    paragraph = element["paragraph"]
+    style = {k: v for k, v in (paragraph.get("paragraphStyle") or {}).items() if k != "headingId"}
+    bullet = paragraph.get("bullet") or {}
+    return style, bullet.get("listId"), bullet.get("nestingLevel", 0)
+
+
+def _widen_to_paragraphs(content: list, start: int, end: int) -> tuple[int, int]:
+    """When a deletion covers whole paragraphs, take one newline with it so no
+    empty line or bullet is left behind. The newline that closes the body or a
+    cell, or sits right before a table, can't be deleted; there the preceding
+    newline goes instead, but only if both paragraphs are formatted alike, since
+    the two merge."""
+    first = last = None
+    for i, element in enumerate(content):
+        low, high = element.get("startIndex", 0), element.get("endIndex", 0)
+        if low <= start < high:
+            first = i
+        if low < end <= high:
+            last = i
+    if first is None or last is None:
+        return start, end
+    head, tail = content[first], content[last]
+    if "paragraph" not in head or "paragraph" not in tail:
+        return start, end
+    head_start, tail_end = head.get("startIndex", 0), tail["endIndex"]
+    if not (_blank_between(head, head_start, start) and _blank_between(tail, end, tail_end)):
+        return start, end
+    if last + 1 < len(content) and "paragraph" in content[last + 1]:
+        return head_start, tail_end
+    if (
+        first > 0
+        and "paragraph" in content[first - 1]
+        and _paragraph_format(content[first - 1]) == _paragraph_format(tail)
+    ):
+        return head_start - 1, tail_end - 1
+    return start, end
+
+
+def _strip_redundant_markers(content: list, start: int, new_text: str) -> str:
+    """Drop "- " / "1. " line prefixes when the text lands in a paragraph that is
+    already a list item; inserted lines inherit the real bullet."""
+    lines = [line for line in new_text.splitlines() if line.strip()]
+    in_list = any(
+        e.get("startIndex", 0) <= start < e.get("endIndex", 0) and (e.get("paragraph") or {}).get("bullet") is not None
+        for e in content
+    )
+    marker = re.compile(r"(?m)^[ \t]*(?:[*\-\u2022]|\d{1,3}[.)])[ \t]+")
+    if in_list and lines and all(marker.match(line) for line in lines):
+        return marker.sub("", new_text)
+    return new_text
+
+
+def _plan_edit(content: list, start: int, end: int, first_char: str, new_text: str) -> list[tuple]:
+    """Ordered ("delete", start, end) / ("insert", index, text) steps that replace
+    a range. Inserted text takes the style of the character just BEFORE it, so
+    the new text goes in right after the passage's first character, which is
+    deleted last; delete-then-insert would pick up the preceding text's style
+    (a replaced bold word would lose its bold)."""
+    if not new_text:
+        return [("delete", *_widen_to_paragraphs(content, start, end))]
+    new_text = _strip_redundant_markers(content, start, new_text)
+    inside = start + _utf16_len(first_char)
+    steps: list[tuple] = []
+    if inside < end:
+        steps.append(("delete", inside, end))
+    steps.append(("insert", inside, new_text))
+    steps.append(("delete", start, inside))
+    return steps
+
+
+def _char_at(content: list, index: int) -> str:
+    """The character at a Docs index (both halves of it, if a surrogate pair)."""
+    for run_start, text in _iter_text_runs(content):
+        if run_start <= index < run_start + _utf16_len(text):
+            units = text.encode("utf-16-le")[2 * (index - run_start) :]
+            return units[:4].decode("utf-16-le", "ignore")[:1]
+    return ""
+
+
 async def edit_google_doc_text(
-    doc_url: str, quoted_text: str, new_text: str, occurrence: int = 1
+    doc_url: str, quoted_text: str, new_text: str, occurrence: int = 1, through_text: str = ""
 ) -> str:
-    """Replace one passage in a Google Doc with new text — a direct edit to the
-    live document, made as the connected account (not a suggestion or comment).
-    quoted_text is the exact passage to replace (whitespace, smart quotes, and
-    capitalization are matched loosely; set occurrence if it repeats); new_text
-    takes the formatting of the passage it replaces; empty new_text deletes it.
-    Needs Editor access on the doc. For feedback on student writing, prefer
-    comment_on_google_doc — use this when the instructor wants the text
-    itself changed. Read the doc first (read_google_doc) so the quote is exact."""
+    """Delete text from a Google Doc, or replace it with new text — a direct edit
+    to the live document, made as the connected account (not a suggestion or
+    comment). quoted_text is the exact passage (whitespace, smart quotes,
+    capitalization, and list markers are matched loosely; set occurrence if it
+    repeats). new_text takes the formatting of the passage it replaces; empty
+    new_text DELETES the passage, and deleting whole paragraphs or list items
+    closes the gap. For a long section, don't quote it all: pass its opening
+    words as quoted_text and its closing words as through_text, and everything
+    from one to the other (images and tables included) is deleted or replaced.
+    Needs Editor access on the doc; undo is only through the doc's version
+    history. For feedback on student writing, prefer comment_on_google_doc —
+    use this when the instructor wants the text itself changed. Read the doc
+    first (read_google_doc) so the quotes are exact."""
     try:
         doc_id = extract_doc_id(doc_url)
     except ValueError as exc:
         return str(exc)
-    quote = quoted_text.strip()
+    quote, through = quoted_text.strip(), through_text.strip()
     if not quote:
         return "quoted_text is empty — nothing to replace. Use insert_text_in_google_doc to add text."
     try:
         document = await _load_document(doc_id)
-        text_range = _locate_range(document, quote, occurrence)
+        text_range, problem = _locate_span(document, quote, through, occurrence)
         if text_range is None:
-            return (
-                "That exact passage isn't in the document"
-                if occurrence <= 1
-                else f"The document has fewer than {occurrence} occurrences of that passage"
-            ) + " — re-read it with read_google_doc and quote the text verbatim."
+            return f"{problem} — nothing changed. Re-read it with read_google_doc and quote the text verbatim."
         start, end = text_range
-        requests: list[dict] = [{"deleteContentRange": {"range": {"startIndex": start, "endIndex": end}}}]
-        if new_text:
-            requests.append({"insertText": {"text": new_text, "location": {"index": start}}})
+        content = _shared_container((document.get("body") or {}).get("content") or [], start, end)
+        if content is None:
+            return (
+                "That passage crosses table cell boundaries, which Google Docs can't edit in one "
+                "step — nothing changed. Edit one cell's text at a time."
+            )
+        requests = [
+            {"insertText": {"location": {"index": step[1]}, "text": step[2]}}
+            if step[0] == "insert"
+            else {"deleteContentRange": {"range": {"startIndex": step[1], "endIndex": step[2]}}}
+            for step in _plan_edit(content, start, end, _char_at(content, start), new_text)
+        ]
         await google_request("POST", DOCS_BATCH.format(doc_id=doc_id), json_body={"requests": requests})
     except GoogleConfigError as exc:
         return str(exc)
     except GoogleAPIError as exc:
         return await _explain_api_error(exc, doc_id)
+    passage = f'"{_preview(quote)}"' + (f' through "{_preview(through)}"' if through else "")
     if new_text:
-        return f'Edited doc {doc_id}: replaced "{_preview(quote)}" with "{_preview(new_text)}".'
-    return f'Edited doc {doc_id}: deleted "{_preview(quote)}".'
+        return f'Edited doc {doc_id}: replaced {passage} with "{_preview(new_text)}".'
+    return f"Edited doc {doc_id}: deleted {passage}."
 
 
 async def insert_text_in_google_doc(
