@@ -181,3 +181,23 @@ def extract_doc_id(url_or_id: str) -> str:
         "'/d/e/2PACX-...' links are read-only renderings and can't be commented on; "
         "ask the student for the sharing link instead."
     )
+
+
+async def google_download(url: str, max_bytes: int = 25 * 1024 * 1024) -> tuple[bytes, str]:
+    """(bytes, content_type) for a short-lived Google content URL, such as a Docs
+    image `contentUri`. Those URLs are already tagged with the requesting account,
+    so the plain GET goes first; a 401/403 is retried with the OAuth token.
+    Raises GoogleAPIError on failure or when the file is larger than max_bytes."""
+    response: Optional[httpx.Response] = None
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+        for authenticated in (False, True):
+            headers = {"Authorization": f"Bearer {await _get_access_token()}"} if authenticated else {}
+            response = await client.get(url, headers=headers)
+            if response.status_code not in (401, 403):
+                break
+    assert response is not None
+    if response.status_code >= 400:
+        raise GoogleAPIError(response.status_code, response.text[:200], url)
+    if len(response.content) > max_bytes:
+        raise GoogleAPIError(413, f"file is {len(response.content)} bytes (limit {max_bytes})", url)
+    return response.content, response.headers.get("content-type", "").split(";")[0].strip()

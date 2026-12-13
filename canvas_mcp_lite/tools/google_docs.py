@@ -360,7 +360,8 @@ async def read_google_doc(doc_url: str) -> str:
     list_google_doc_links or get_submission_content, or pass a bare Drive file
     ID). Reads the CURRENT
     version of the doc, not a snapshot. Use this before comment_on_google_doc so
-    feedback quotes the student's actual wording."""
+    feedback quotes the student's actual wording. Text only — call
+    get_google_doc_images to see photos, screenshots, and collages."""
     try:
         doc_id = extract_doc_id(doc_url)
     except ValueError as exc:
