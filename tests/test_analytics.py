@@ -74,11 +74,7 @@ def _install(monkeypatch, other_enrollments=None, enrollment_error=None, courses
             return [val] if val else []
         raise AssertionError(path)
 
-    async def fake_request(method, path, params=None, json_body=None, data=None):
-        raise AssertionError("no single requests expected")
-
     monkeypatch.setattr(analytics, "canvas_paginated", fake_paginated)
-    monkeypatch.setattr(analytics, "canvas_request", fake_request)
 
 
 def test_student_grades_report(monkeypatch):

@@ -18,7 +18,7 @@ from ..google_client import (
     google_download,
     google_request,
 )
-from .google_docs import _explain_api_error
+from .google_docs import explain_doc_error
 
 MAX_DIMENSION = 1568  # Claude downsizes anything larger, so sending more only costs bytes
 PASS_THROUGH_BYTES = 1024 * 1024  # small images within MAX_DIMENSION go out unchanged
@@ -235,7 +235,7 @@ async def get_google_doc_images(
                 "in Drive, or a Slides deck?). Use read_google_slides for a deck, or "
                 "get_submission_content for an uploaded file."
             )
-        return await _explain_api_error(exc, doc_id)
+        return await explain_doc_error(exc, doc_id)
 
     title = document.get("title", doc_id)
     entries = collect_images(document)

@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Optional, Union
 
-from ..client import CanvasAPIError, canvas_paginated, canvas_request
+from ..client import CanvasAPIError, canvas_paginated
 from ..util import format_date, get_course_id
 
 

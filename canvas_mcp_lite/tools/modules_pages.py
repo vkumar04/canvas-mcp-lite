@@ -232,7 +232,8 @@ async def delete_page(course_identifier: Union[str, int], page_url: str) -> str:
 
 
 async def delete_module(course_identifier: Union[str, int], module_id: Union[str, int]) -> str:
-    """Permanently delete a module and all its items (the items themselves, e.g. pages, are not deleted). This cannot be undone."""
+    """Permanently delete a module and its list of items. The content those items
+    point to (pages, assignments, files) stays in the course. This cannot be undone."""
     course_id = await get_course_id(course_identifier)
     module = await canvas_request("DELETE", f"/courses/{course_id}/modules/{module_id}")
     return f"Deleted module '{module.get('name', module_id)}'."

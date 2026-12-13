@@ -12,19 +12,19 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Optional
+from typing import Optional, Union
 
 from ..google_client import (
     GOOGLE_SLIDES_API,
     GoogleAPIError,
     GoogleConfigError,
-    connected_account_email,
     extract_doc_id,
     google_request,
 )
 from ..util import format_date
 from .files import _cap_text
-from .google_docs import _char_at, _check_link_url, _locate_range, _plan_edit, _preview, _utf16_len
+from .google_common import COMMENT_FIELDS, explain_google_error
+from .google_text import char_at, check_link_url, locate_range, plan_edit, preview, utf16_len
 
 GOOGLE_SLIDES_MIME = "application/vnd.google-apps.presentation"
 
@@ -48,20 +48,17 @@ def _new_object_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
-async def _explain_api_error(exc: GoogleAPIError, presentation_id: str) -> str:
-    if exc.status_code in (403, 404):
-        email = await connected_account_email()
-        acting_as = f" ({email})" if email else ""
-        return (
-            f"Can't access Google Slides deck {presentation_id} (HTTP {exc.status_code}). "
-            f"The connected instructor Google account{acting_as} most likely doesn't "
-            "have access to this presentation, or the Google Slides API isn't "
-            "enabled in the Cloud project. For a student's deck, ask them to share "
-            "it with that account (Commenter to comment, Editor to edit); for the "
-            "instructor's own decks, check that the Slides API is enabled at "
-            "console.cloud.google.com → APIs & Services → Library."
-        )
-    return str(exc)
+async def _explain_api_error(exc: Union[GoogleConfigError, GoogleAPIError], presentation_id: str) -> str:
+    return await explain_google_error(
+        exc,
+        f"Google Slides deck {presentation_id}",
+        "doesn't have access to this presentation, or the Google Slides API isn't "
+        "enabled in the Cloud project. For a student's deck, ask them to share "
+        "it with that account (Commenter to comment, Editor to edit); for the "
+        "instructor's own decks, check that the Slides API is enabled at "
+        "console.cloud.google.com → APIs & Services → Library.",
+        "Google Slides API",
+    )
 
 
 def _extract_id(url_or_id: str) -> str:
@@ -272,9 +269,7 @@ async def read_google_slides(presentation_url: str) -> str:
         return str(exc)
     try:
         presentation = await _get_presentation(presentation_id)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     return format_presentation(presentation)
 
@@ -362,7 +357,7 @@ def _text_as_doc_content(text: Optional[dict]) -> list[dict]:
         run = element.get("textRun")
         value = (run or element.get("autoText") or {}).get("content", "")
         start = element.get("startIndex", position)
-        position = element.get("endIndex", start + _utf16_len(value))
+        position = element.get("endIndex", start + utf16_len(value))
         if not content:
             content.append({"startIndex": start, "paragraph": {"elements": []}})
         item: dict = {"startIndex": start, "endIndex": position}
@@ -433,9 +428,7 @@ async def update_google_slide_text(presentation_url: str, object_id: str, new_te
         if not requests:
             return f"'{object_id}' is already empty — nothing to do."
         await _batch_update(presentation_id, requests)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
 
     preview = new_text.strip().replace("\n", " / ")
@@ -475,7 +468,7 @@ def _locate_in_element(
             f"'{target_id}' is not a text element — for a table cell use '{target_id}:<row>:<col>'."
         )
     content = _text_as_doc_content(text)
-    text_range = _locate_range({"body": {"content": content}}, quote, occurrence)
+    text_range = locate_range({"body": {"content": content}}, quote, occurrence)
     if text_range is None:
         raise _PassageNotFound(
             (
@@ -521,18 +514,16 @@ async def edit_google_slide_text(
                     "textRange": {"type": "FIXED_RANGE", "startIndex": step[1], "endIndex": step[2]},
                 }
             }
-            for step in _plan_edit(content, start, end, _char_at(content, start), new_text)
+            for step in plan_edit(content, start, end, char_at(content, start), new_text)
         ]
         await _batch_update(presentation_id, requests)
     except _PassageNotFound as exc:
         return str(exc)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     if new_text:
-        return f"Edited '{object_id}' in deck {presentation_id}: replaced \"{_preview(quote)}\" with \"{_preview(new_text)}\"."
-    return f"Edited '{object_id}' in deck {presentation_id}: deleted \"{_preview(quote)}\"."
+        return f"Edited '{object_id}' in deck {presentation_id}: replaced \"{preview(quote)}\" with \"{preview(new_text)}\"."
+    return f"Edited '{object_id}' in deck {presentation_id}: deleted \"{preview(quote)}\"."
 
 
 async def link_text_in_google_slides(
@@ -553,7 +544,7 @@ async def link_text_in_google_slides(
     object_id, quote, url = object_id.strip(), quoted_text.strip(), url.strip()
     if not quote:
         return "quoted_text is empty — pass the words on the slide that should be linked."
-    if problem := _check_link_url(url):
+    if problem := check_link_url(url):
         return problem
     try:
         target, _, (start, end) = _locate_in_element(
@@ -571,13 +562,11 @@ async def link_text_in_google_slides(
         await _batch_update(presentation_id, [request])
     except _PassageNotFound as exc:
         return str(exc)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     if url:
-        return f"Linked \"{_preview(quote)}\" to {url} in '{object_id}' of deck {presentation_id}."
-    return f"Removed the link from \"{_preview(quote)}\" in '{object_id}' of deck {presentation_id}."
+        return f"Linked \"{preview(quote)}\" to {url} in '{object_id}' of deck {presentation_id}."
+    return f"Removed the link from \"{preview(quote)}\" in '{object_id}' of deck {presentation_id}."
 
 
 async def replace_text_in_google_slides(
@@ -604,9 +593,7 @@ async def replace_text_in_google_slides(
         request["replaceAllText"]["pageObjectIds"] = ids
     try:
         result = await _batch_update(presentation_id, [request])
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     replies = (result or {}).get("replies") or [{}]
     count = (replies[0].get("replaceAllText") or {}).get("occurrencesChanged", 0)
@@ -633,9 +620,7 @@ async def update_google_slide_notes(presentation_url: str, slide_id: str, notes:
         if not requests:
             return f"Slide '{slide_id}' already has no notes — nothing to do."
         await _batch_update(presentation_id, requests)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     return f"Updated speaker notes on slide '{slide_id}' in deck {presentation_id}."
 
@@ -707,9 +692,7 @@ async def add_google_slide(
     try:
         await _batch_update(presentation_id, requests)
         await _set_notes_after_create(presentation_id, slide_id, notes)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     where = f"at position {position}" if position else "at the end"
     return f"Added slide '{title.strip() or '(untitled)'}' (slide_id: {slide_id}) {where} of deck {presentation_id}."
@@ -738,9 +721,7 @@ async def move_google_slide(presentation_url: str, slide_id: str, position: int)
             presentation_id,
             [{"updateSlidesPosition": {"slideObjectIds": [slide_id], "insertionIndex": insertion}}],
         )
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     return f"Moved slide '{slide_id}' from position {current} to {target} in deck {presentation_id}."
 
@@ -758,9 +739,7 @@ async def duplicate_google_slide(presentation_url: str, slide_id: str) -> str:
         await _batch_update(
             presentation_id, [{"duplicateObject": {"objectId": slide_id, "objectIds": {slide_id: new_id}}}]
         )
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     return (
         f"Duplicated slide '{slide_id}' → new slide_id {new_id} (placed right after it) in deck "
@@ -778,9 +757,7 @@ async def delete_google_slide(presentation_url: str, slide_id: str) -> str:
         return str(exc)
     try:
         await _batch_update(presentation_id, [{"deleteObject": {"objectId": slide_id}}])
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     return f"Deleted slide '{slide_id}' from deck {presentation_id}."
 
@@ -812,13 +789,11 @@ async def delete_google_slide_element(presentation_url: str, object_id: str) -> 
         if element is None:
             return f"No element with id '{target_id}' on any slide — nothing deleted. Re-run read_google_slides."
         await _batch_update(presentation_id, [{"deleteObject": {"objectId": target_id}}])
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     described: list[str] = []
     _describe_element(element, described)
-    return f"Deleted from deck {presentation_id}: {_preview(' '.join(described), 160) or target_id}"
+    return f"Deleted from deck {presentation_id}: {preview(' '.join(described), 160) or target_id}"
 
 
 # --- Creating decks -----------------------------------------------------------
@@ -900,9 +875,7 @@ async def copy_google_slides(presentation_url: str, new_title: str) -> str:
             params={"fields": "id,name", "supportsAllDrives": "true"},
             json_body={"name": new_title.strip()},
         )
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     new_id = copied.get("id")
     return (
@@ -913,11 +886,6 @@ async def copy_google_slides(presentation_url: str, new_title: str) -> str:
 
 
 # --- Commenting (student decks) ------------------------------------------------
-
-_COMMENT_FIELDS = (
-    "id,content,author(displayName),createdTime,resolved,"
-    "quotedFileContent(value),replies(author(displayName),content,createdTime)"
-)
 
 
 async def list_google_slides_comments(presentation_url: str) -> str:
@@ -932,11 +900,9 @@ async def list_google_slides_comments(presentation_url: str) -> str:
         result = await google_request(
             "GET",
             f"/files/{presentation_id}/comments",
-            params={"fields": f"comments({_COMMENT_FIELDS}),nextPageToken", "pageSize": 100},
+            params={"fields": f"comments({COMMENT_FIELDS}),nextPageToken", "pageSize": 100},
         )
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
 
     comments = result.get("comments") or []
@@ -977,11 +943,9 @@ async def comment_on_google_slides(presentation_url: str, comment: str, quoted_t
         body["quotedFileContent"] = {"mimeType": "text/plain", "value": quote}
     try:
         created = await google_request(
-            "POST", f"/files/{presentation_id}/comments", params={"fields": _COMMENT_FIELDS}, json_body=body
+            "POST", f"/files/{presentation_id}/comments", params={"fields": COMMENT_FIELDS}, json_body=body
         )
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, presentation_id)
     author = (created.get("author") or {}).get("displayName", "the connected account")
     quote_note = f'\nre: "{quote}"' if quote else ""

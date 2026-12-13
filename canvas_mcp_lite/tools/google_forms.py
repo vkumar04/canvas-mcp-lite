@@ -12,16 +12,16 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from ..google_client import (
     GoogleAPIError,
     GoogleConfigError,
-    connected_account_email,
     extract_doc_id,
     google_request,
 )
 from ..util import format_date
+from .google_common import explain_google_error
 
 GOOGLE_FORMS_API = "https://forms.googleapis.com/v1"
 GOOGLE_FORMS_MIME = "application/vnd.google-apps.form"
@@ -73,24 +73,15 @@ def _extract_id(url_or_id: str) -> str:
         )
 
 
-async def _explain_api_error(exc: GoogleAPIError, form_id: str) -> str:
-    if exc.status_code == 403 and "SERVICE_DISABLED" in str(exc):
-        return (
-            "The Google Forms API isn't enabled in the server's Google Cloud project. "
-            "The server admin needs to enable it at console.cloud.google.com → APIs & "
-            "Services → Library → Google Forms API, wait a minute, and retry."
-        )
-    if exc.status_code in (403, 404):
-        email = await connected_account_email()
-        acting_as = f" ({email})" if email else ""
-        return (
-            f"Can't access Google Form {form_id} (HTTP {exc.status_code}). The connected "
-            f"instructor Google account{acting_as} most likely isn't an editor of this "
-            "form — share it with that account as an editor and try again."
-        )
-    if exc.status_code == 400:
+async def _explain_api_error(exc: Union[GoogleConfigError, GoogleAPIError], form_id: str) -> str:
+    if isinstance(exc, GoogleAPIError) and exc.status_code == 400:
         return f"Google Forms rejected the request: {exc}"
-    return str(exc)
+    return await explain_google_error(
+        exc,
+        f"Google Form {form_id}",
+        "isn't an editor of this form — share it with that account as an editor and try again.",
+        "Google Forms API",
+    )
 
 
 async def _get_form(form_id: str) -> dict:
@@ -376,9 +367,7 @@ async def read_google_form(form_url: str) -> str:
         return str(exc)
     try:
         return format_form(await _get_form(form_id))
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, form_id)
 
 
@@ -445,9 +434,7 @@ async def add_google_form_questions(form_url: str, questions_json: str, position
         )).get("form") or form
     except (ValueError, FormSpecError) as exc:
         return f"Nothing added — {exc}"
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, form_url)
     return f"Added {len(items)} item(s) to form {form_id}.\n\n" + format_form(form)
 
@@ -493,9 +480,7 @@ async def update_google_form_question(form_url: str, item_id: str, question_json
         return f"question_json is not valid JSON: {exc}"
     except (ValueError, FormSpecError) as exc:
         return f"Nothing changed — {exc}"
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, form_url)
     updated = next((i for i in form.get("items") or [] if i.get("itemId") == item_id.strip()), None)
     now = json.dumps(item_to_spec(updated) if updated else merged, ensure_ascii=False)
@@ -542,9 +527,7 @@ async def update_google_form(
                          else bool(is_published) if published is not None else state.get("isAcceptingResponses", True))
             await _set_publish(form_id, bool(is_published), bool(accepting and is_published))
         form = await _get_form(form_id)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, form_id)
     header = format_form(form).split("\n\nDescription:")[0]
     return f"Updated form {form_id}.\n{header}"
@@ -564,9 +547,7 @@ async def delete_google_form_question(form_url: str, item_id: str) -> str:
         await _batch_update(form_id, [{"deleteItem": {"location": {"index": index}}}])
     except ValueError as exc:
         return str(exc)
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, form_url)
     return f"Deleted item {item_id} ('{items[index].get('title', '')}', #{index + 1}) from form {form_id}. {len(items) - 1} item(s) remain."
 
@@ -601,9 +582,7 @@ async def list_google_form_responses(form_url: str, limit: int = 100) -> str:
             token = page.get("nextPageToken")
             if not token:
                 break
-    except GoogleConfigError as exc:
-        return str(exc)
-    except GoogleAPIError as exc:
+    except (GoogleConfigError, GoogleAPIError) as exc:
         return await _explain_api_error(exc, form_id)
 
     titles: dict[str, str] = {}

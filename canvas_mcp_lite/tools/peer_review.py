@@ -5,9 +5,9 @@ import json
 import random
 from typing import Union
 
-from ..canvadocs import fetch_attachment_annotations, local_user_id
+from ..canvadocs import CanvadocsUnavailable, fetch_attachment_annotations, local_user_id
 from ..client import CanvasAPIError, canvas_paginated, canvas_request
-from ..util import format_date, get_course_id
+from ..util import get_course_id
 
 
 # DocViewer annotation types that carry reviewer commentary vs. pure markup.
@@ -32,18 +32,35 @@ def _annotation_text(ann: dict) -> str:
     return contents or (f'(marked: "{quoted[:80]}")' if quoted else "")
 
 
-async def _submission_annotations(course_id: int, assignment_id, user_id) -> list[dict]:
-    """All DocViewer annotations across a student's submitted file(s)."""
+async def _submission_annotations(course_id: int, assignment_id, user_id) -> tuple[list[dict], list[str]]:
+    """(annotations, problems): all DocViewer annotations across a student's
+    submitted file(s), plus a note for each file whose annotations couldn't be read."""
     sub = await canvas_request(
         "GET", f"/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}"
     )
     out: list[dict] = []
+    problems: list[str] = []
     for att in sub.get("attachments") or []:
-        anns = await fetch_attachment_annotations(att.get("preview_url", ""))
+        name = att.get("display_name", att.get("filename", "file"))
+        try:
+            anns = await fetch_attachment_annotations(att.get("preview_url", ""))
+        except CanvadocsUnavailable as exc:
+            problems.append(f"{name}: {exc}")
+            continue
         for a in anns:
             a["_file"] = att.get("display_name", att.get("filename", "file"))
         out.extend(anns)
-    return out
+    return out, problems
+
+
+def _unreadable_note(problems: list[str]) -> str:
+    if not problems:
+        return ""
+    return (
+        "\n\nCouldn't read DocViewer annotations for: " + "; ".join(problems) + ". Canvas "
+        "has no public API for these, so the browser flow this tool replays may have "
+        "changed: check the submission in SpeedGrader, and report it so the tool can be fixed."
+    )
 
 
 def _rotation_pairs(user_ids: list, reviews_each: int) -> list[tuple]:
@@ -330,7 +347,8 @@ async def get_submission_annotations(
     reviewers_only=True (default) shows only student peer-reviewer annotations
     and hides the instructor's own; set False to include everyone."""
     course_id = await get_course_id(course_identifier)
-    annotations = await _submission_annotations(course_id, assignment_id, user_id)
+    annotations, problems = await _submission_annotations(course_id, assignment_id, user_id)
+    note = _unreadable_note(problems)
     if reviewers_only:
         annotations = [a for a in annotations if a.get("user_role") == "student"]
     if not annotations:
@@ -339,6 +357,7 @@ async def get_submission_annotations(
             + (" from peer reviewers." if reviewers_only else ".")
             + " (Reviewers may have used the comment box instead, left nothing yet, "
             "or the submission isn't a DocViewer-rendered file.)"
+            + note
         )
 
     by_author: dict = {}
@@ -363,6 +382,7 @@ async def get_submission_annotations(
     return (
         f"DocViewer annotations on submission (assignment {assignment_id}, user {user_id}):\n\n"
         + "\n\n".join(blocks)
+        + note
     )
 
 
@@ -392,13 +412,15 @@ async def summarize_reviewer_annotations(
         )
 
     sections = []
+    problems: list[str] = []
     total_annotations = 0
     total_with_text = 0
     completed = 0
     for r in assigned:
         reviewee = r.get("user", {}) or {}
         reviewee_name = reviewee.get("display_name", reviewee.get("name", f"user {r.get('user_id')}"))
-        anns = await _submission_annotations(course_id, assignment_id, r.get("user_id"))
+        anns, file_problems = await _submission_annotations(course_id, assignment_id, r.get("user_id"))
+        problems.extend(f"{reviewee_name}'s {p}" for p in file_problems)
         mine = [a for a in anns if local_user_id(a.get("user_id")) == reviewer_local]
         with_text = [a for a in mine if _annotation_text(a)]
         total_annotations += len(mine)
@@ -420,7 +442,7 @@ async def summarize_reviewer_annotations(
         f"Assigned {len(assigned)} review(s); left annotations on {completed}. "
         f"Total: {total_annotations} annotation(s), {total_with_text} carrying written feedback.\n\n"
     )
-    return summary + "\n\n".join(sections)
+    return summary + "\n\n".join(sections) + _unreadable_note(problems)
 
 
 async def delete_peer_review(

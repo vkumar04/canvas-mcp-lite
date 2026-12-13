@@ -4,20 +4,20 @@ A lean, instructor-focused [MCP](https://modelcontextprotocol.io) server for Can
 
 ## Tools
 
-94 tools across 15 domains, organized by risk level:
+125 tools across 18 modules, organized by risk level:
 
 | Group | Count | Examples |
 |---|---|---|
-| Read | 45 | `list_courses`, `list_ungraded_submissions`, `get_submission_content`, `get_submission_forensics`, `get_submission_annotations`, `read_google_slides`, `get_new_quiz_item_analysis` |
-| Write | 39 | `create_assignment`, `grade_submission`, `grade_with_rubric`, `comment_on_google_doc`, `edit_google_doc_text`, `update_google_slide_text`, `create_google_slides`, `randomly_assign_peer_reviews`, `upload_course_file` |
-| Delete | 10 | `delete_assignment`, `delete_page`, `bulk_delete_announcements`, `delete_google_slide` |
+| Read | 53 | `list_courses`, `list_ungraded_submissions`, `get_submission_content`, `get_submission_forensics`, `get_submission_annotations`, `read_google_slides`, `get_new_quiz_item_analysis` |
+| Write | 55 | `create_assignment`, `grade_submission`, `grade_with_rubric`, `comment_on_google_doc`, `edit_google_doc_text`, `update_google_slide_text`, `create_google_slides`, `randomly_assign_peer_reviews`, `upload_course_file` |
+| Delete | 17 | `delete_assignment`, `delete_page`, `bulk_delete_announcements`, `delete_google_slide` |
 
 Highlights:
 
 - **Read what students actually submitted** — `get_submission_content` extracts text from uploaded PDFs, DOCX files, and plain text (plus typed text entries, URLs, and discussion submissions) and includes the submission comment thread, so grading tools work from real content.
 - **A real grading workflow** — `list_ungraded_submissions` is the grading queue, `grade_submission` handles points, pass/fail, letter, and percent grades (and reports partial success when Canvas saves a comment but rejects a grade), and `post_grades`/`hide_grades` control when students see results.
 - **Course codes or IDs** — every course-scoped tool accepts either a numeric course ID or a `course_code` string (resolved with a short-TTL cache).
-- **Safe by default** — assignments and pages are created unpublished unless you say otherwise; destructive tools are clearly marked.
+- **Safe by default** — assignments, pages, quizzes, forms, and discussion topics are created unpublished unless you say otherwise; destructive tools are clearly marked.
 - **Peer review, end to end** — assign reviews randomly (`randomly_assign_peer_reviews`, a fair shuffled rotation) or from your own pairings/groups (`assign_peer_reviews_manual`); both only involve students **who submitted their own draft** — no one reviews (or is reviewed) if they didn't turn in their draft, so no one earns reviewer credit without doing their own work. Then `get_submission_annotations` and `summarize_reviewer_annotations` read the highlights and margin comments reviewers leave in Canvas's **DocViewer** (which never appear in the normal comment thread), so you can grade the quality of each student's peer feedback. All with dry-run previews.
 - **LLM-friendly output** — every tool returns formatted, readable text rather than raw JSON.
 - **Grade Google Docs in place** — when students submit Google Doc links, `read_google_doc` reads the live document and `comment_on_google_doc` leaves feedback as real Google Docs comments from the instructor's account (see below).
@@ -50,15 +50,15 @@ Notes:
 
 ## Setup
 
-Requires Python 3.10+.
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
-1. **Install** (editable, from the project root):
+1. **Install** from the project root. `uv.lock` pins every dependency to the exact version CI tests and Railway deploys, so don't bypass it with `pip install`:
 
    ```sh
-   python -m venv .venv
-   source .venv/bin/activate
-   pip install -e .
+   uv sync --extra dev        # creates .venv with the locked versions
    ```
+
+   After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. CI runs `uv sync --locked`, which fails if the lock is stale.
 
 2. **Configure credentials** in a `.env` file next to the package:
 
@@ -101,17 +101,28 @@ Or in a Claude Desktop / MCP client config:
 canvas_mcp_lite/
   server.py      FastMCP entry point; registers READ/WRITE/DELETE tool lists
   client.py      Async Canvas API client: auth, pagination, retry, errors
-  google_client.py  Google Drive/Docs/Slides API client (refresh-token auth, file-ID parsing)
+  google_client.py  Google API client (refresh-token auth, retries, file-ID parsing)
   google_auth.py    One-time OAuth setup CLI (canvas-mcp-google-auth)
   util.py        Course code → ID resolution (cached), date formatting
+  canvadocs.py   DocViewer annotation reader (undocumented Canvas flow)
   tools/         One module per domain: courses, assignments, grading,
                  modules_pages, announcements, discussions, files, quizzes,
-                 messaging, peer_review, analytics, integrity, google_docs,
-                 google_slides, new_quizzes
+                 quiz_questions, messaging, peer_review, analytics, integrity,
+                 new_quizzes, google_docs, google_doc_images,
+                 google_doc_forensics, google_slides, google_forms
+                 (google_common and google_text are shared helpers)
+scripts/
+  smoke_test.py  Live check of the Google tools (and Canvas reads) on throwaway files
 ```
+
+## Testing
+
+- `uv run pytest -q` runs the unit tests. They never touch the network: every Canvas and Google call is faked.
+- `uv run ruff check` runs pyflakes checks (unused imports, undefined names). CI runs both on every push.
+- `uv run python scripts/smoke_test.py` runs the tools against the **real** Google APIs on throwaway files it deletes afterwards, and reports which fallbacks fired (anchored comments, the revision-history endpoints behind forensics). Add `--canvas` for read-only Canvas checks, and `--annotations COURSE ASSIGNMENT USER` to test the DocViewer flow. Run it after upgrading dependencies, or when a Google or Canvas tool starts behaving oddly. The unit tests can't catch an API that changed under us; this can.
 
 ## Notes
 
 - The package name is `canvas_mcp_lite` and it uses relative imports — run it through the installed `canvas-mcp-lite` script, not `python server.py`.
 - File downloads for text extraction are capped at 25MB; scanned/image-only PDFs return a notice instead of text.
-- Canvas API errors surface with status code and URL; transient timeouts are retried with backoff.
+- Canvas and Google API errors surface with status code and URL. Reads retry transient failures (timeouts, 5xx, rate limits) with backoff; writes retry only when the request provably never arrived, so a comment or edit is never applied twice.

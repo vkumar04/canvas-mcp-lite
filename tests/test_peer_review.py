@@ -1,7 +1,12 @@
 import asyncio
 from collections import Counter
 
+import httpx
+import pytest
+
 from canvas_mcp_lite.tools import peer_review
+
+REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 def test_rotation_pairs_properties():
@@ -114,7 +119,7 @@ def test_get_submission_annotations_groups_by_reviewer(monkeypatch):
             {"type": "highlight", "page": 0, "user_name": "Hayley Lawson",
              "user_id": "73010000000056571", "user_role": "teacher",
              "contents": "instructor note", "text": None},
-        ]
+        ], []
 
     monkeypatch.setattr(peer_review, "get_course_id", fake_course_id)
     monkeypatch.setattr(peer_review, "_submission_annotations", fake_annotations)
@@ -148,8 +153,8 @@ def test_summarize_reviewer_aggregates_across_assigned(monkeypatch):
         if user_id == 404519:
             return [{"type": "highlight", "page": 0, "user_name": "Jaimie Eason",
                      "user_id": "73010000000416654", "user_role": "student",
-                     "contents": "Good point.", "text": None}]
-        return []  # left nothing on Cass's draft
+                     "contents": "Good point.", "text": None}], []
+        return [], ["draft.pdf: the annotations endpoint answered HTTP 500"]  # unreadable
 
     monkeypatch.setattr(peer_review, "get_course_id", fake_course_id)
     monkeypatch.setattr(peer_review, "canvas_paginated", fake_paginated)
@@ -158,6 +163,7 @@ def test_summarize_reviewer_aggregates_across_assigned(monkeypatch):
     result = asyncio.run(peer_review.summarize_reviewer_annotations(264948, 2971223, 416654))
     assert "Assigned 2 review(s); left annotations on 1" in result
     assert "Total: 1 annotation(s), 1 carrying written feedback" in result
+    assert "Couldn't read DocViewer annotations for: Cass Garcia's draft.pdf" in result
     assert "On Dilara Thompson's draft — 1 annotation(s)" in result
     assert "On Cass Garcia's draft — 0 annotation(s)" in result
 
@@ -246,3 +252,32 @@ def test_random_assignment_needs_two_submitters(monkeypatch):
     monkeypatch.setattr(peer_review, "canvas_paginated", fake_paginated)
     result = asyncio.run(peer_review.randomly_assign_peer_reviews(264948, 999))
     assert "need at least 2" in result
+
+
+def _docviewer(monkeypatch, annotations_response):
+    """Route the canvadoc_session redirect and the annotations call through a mock."""
+    from canvas_mcp_lite import canvadocs
+
+    def handler(request):
+        if "canvadoc_session" in str(request.url):
+            return httpx.Response(302, headers={"Location": "https://canvadocs.test/1/sessions/abc.def/view"})
+        if request.url.path.endswith("/view"):
+            return httpx.Response(200, text="<html>")
+        return annotations_response
+
+    monkeypatch.setattr(canvadocs, "CANVAS_API_URL", "https://canvas.test/api/v1")
+    monkeypatch.setattr(
+        canvadocs.httpx, "AsyncClient", lambda **kw: REAL_ASYNC_CLIENT(transport=httpx.MockTransport(handler), **kw)
+    )
+    return canvadocs
+
+
+def test_canvadocs_reads_annotations_and_flags_a_changed_flow(monkeypatch):
+    canvadocs = _docviewer(monkeypatch, httpx.Response(200, json={"data": [{"type": "point"}]}))
+    url = "/api/v1/canvadoc_session?blob=x"
+    assert asyncio.run(canvadocs.fetch_attachment_annotations(url)) == [{"type": "point"}]
+    assert asyncio.run(canvadocs.fetch_attachment_annotations("https://example.com/file.pdf")) == []
+
+    canvadocs = _docviewer(monkeypatch, httpx.Response(404, text="gone", headers={"content-type": "text/html"}))
+    with pytest.raises(canvadocs.CanvadocsUnavailable, match="HTTP 404"):
+        asyncio.run(canvadocs.fetch_attachment_annotations(url))

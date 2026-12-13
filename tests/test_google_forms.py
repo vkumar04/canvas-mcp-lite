@@ -41,7 +41,7 @@ def _form(items=None, is_quiz=True, published=False):
         "info": {"title": "Exit ticket", "description": "Week 3"},
         "settings": {"quizSettings": {"isQuiz": is_quiz}},
         "items": _stored(items if items is not None else parse_questions(json.dumps(QUIZ), True)),
-        "responderUri": f"https://docs.google.com/forms/d/e/xyz/viewform",
+        "responderUri": "https://docs.google.com/forms/d/e/xyz/viewform",
         "publishSettings": {"publishState": {"isPublished": published, "isAcceptingResponses": published}},
     }
 

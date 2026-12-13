@@ -19,6 +19,8 @@ from typing import Any, Optional
 import httpx
 from dotenv import load_dotenv
 
+from .client import _request_with_retry
+
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -48,7 +50,7 @@ class GoogleAPIError(Exception):
     def __init__(self, status_code: int, message: str, url: str):
         self.status_code = status_code
         self.url = url
-        super().__init__(f"Google Drive API error {status_code} for {url}: {message}")
+        super().__init__(f"Google API error {status_code} for {url}: {message}")
 
 
 # Refresh token minted through the in-chat connect_google_docs flow this
@@ -98,9 +100,11 @@ async def _get_access_token(force: bool = False) -> str:
         # (e.g. OAuth consent screen still in "Testing" mode caps tokens at 7 days).
         if "invalid_grant" in response.text:
             raise GoogleConfigError(
-                "The stored Google refresh token is no longer valid — the "
-                "instructor needs to re-run `canvas-mcp-google-auth` and update "
-                "GOOGLE_OAUTH_REFRESH_TOKEN. (If this keeps happening, publish "
+                "The stored Google refresh token is no longer valid, so the "
+                "instructor needs to reconnect: run the connect_google_docs tool and "
+                "open the sign-in link it returns (a local stdio server runs "
+                "`canvas-mcp-google-auth` instead), then save the new "
+                "GOOGLE_OAUTH_REFRESH_TOKEN in the server's environment. (If this keeps happening, publish "
                 "the OAuth consent screen: apps left in 'Testing' mode expire "
                 "refresh tokens after 7 days.)"
             )
@@ -112,6 +116,24 @@ async def _get_access_token(force: bool = False) -> str:
     return _access_token
 
 
+def _google_throttled(response: httpx.Response) -> bool:
+    """Google's rate limiter: 429, or a 403 whose reason is a rate limit
+    (Drive reports per-user quota that way). Rejected before doing any work."""
+    if response.status_code == 429:
+        return True
+    return response.status_code == 403 and "ateLimitExceeded" in response.text
+
+
+def _network_error(method: str, url: str, exc: httpx.HTTPError) -> GoogleAPIError:
+    detail = f"network error talking to Google ({exc.__class__.__name__})"
+    if method.upper() not in ("GET", "HEAD") and isinstance(exc, httpx.TimeoutException):
+        detail += (
+            "; the change may still have been applied, so read the file again "
+            "before retrying"
+        )
+    return GoogleAPIError(0, detail, url)
+
+
 async def google_request(
     method: str,
     path: str,
@@ -121,20 +143,29 @@ async def google_request(
 ) -> Any:
     """Single Google API call (path is relative to the Drive v3 base, or an
     absolute https URL for non-Drive endpoints like docs.google.com). Raises
-    GoogleAPIError on non-2xx; retries once on 401 with a fresh access token.
+    GoogleAPIError on non-2xx or a network failure; retries once on 401 with a
+    fresh access token. Transient failures retry on the same terms as Canvas
+    calls: reads on timeouts, 5xx, and rate limits; writes only when Google
+    provably did nothing (connection errors, rate limits), since a resent
+    batchUpdate or comment would apply twice.
     raw=True returns response text (for file exports) instead of parsed JSON."""
     url = path if path.startswith("https://") else GOOGLE_DRIVE_API + path
     response: Optional[httpx.Response] = None
     for attempt in range(2):
         token = await _get_access_token(force=attempt > 0)
         async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.request(
-                method,
-                url,
-                params=params,
-                json=json_body,
-                headers={"Authorization": f"Bearer {token}"},
-            )
+            try:
+                response = await _request_with_retry(
+                    client,
+                    method,
+                    url,
+                    throttled=_google_throttled,
+                    params=params,
+                    json=json_body,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+            except httpx.HTTPError as exc:
+                raise _network_error(method, url, exc) from exc
         if response.status_code != 401:
             break
     assert response is not None
@@ -192,7 +223,12 @@ async def google_download(url: str, max_bytes: int = 25 * 1024 * 1024) -> tuple[
     async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
         for authenticated in (False, True):
             headers = {"Authorization": f"Bearer {await _get_access_token()}"} if authenticated else {}
-            response = await client.get(url, headers=headers)
+            try:
+                response = await _request_with_retry(
+                    client, "GET", url, throttled=_google_throttled, headers=headers
+                )
+            except httpx.HTTPError as exc:
+                raise _network_error("GET", url, exc) from exc
             if response.status_code not in (401, 403):
                 break
     assert response is not None

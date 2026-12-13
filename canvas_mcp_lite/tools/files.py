@@ -9,6 +9,7 @@ import httpx
 from docx import Document
 from pypdf import PdfReader
 
+from .. import client as canvas_client
 from ..client import canvas_paginated, canvas_request
 from ..util import get_course_id
 
@@ -29,9 +30,21 @@ async def download_and_extract_text(url: str, content_type: str, name: str) -> s
     """Download a file from a pre-signed Canvas URL and extract readable text.
     Supports PDF, DOCX, and plain text. Shared by read_course_file and submission-content tools."""
     async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
-        response = await client.get(url)
-        response.raise_for_status()
-        content = response.content
+        # Streamed so an oversized file is refused partway instead of being read
+        # whole into memory (submission attachments arrive here with no prior size check).
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
+            chunks: list[bytes] = []
+            received = 0
+            async for chunk in response.aiter_bytes():
+                received += len(chunk)
+                if received > MAX_DOWNLOAD_BYTES:
+                    return (
+                        f"'{name}' is over the {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB limit for text "
+                        "extraction — open it in Canvas instead."
+                    )
+                chunks.append(chunk)
+            content = b"".join(chunks)
 
     lower_name = name.lower()
 
@@ -132,7 +145,13 @@ async def upload_course_file(
         )
         if response.status_code in (301, 302, 303, 307, 308):
             confirm_url = response.headers["location"]
-            confirm = await client.get(confirm_url, headers={"Accept": "application/json"})
+            headers = {"Accept": "application/json"}
+            # Canvas requires the confirm GET to carry the API token ("this request is
+            # back against Canvas again"), but only send it to the Canvas host itself.
+            canvas_host = httpx.URL(canvas_client.CANVAS_API_URL or "").host
+            if canvas_host and httpx.URL(confirm_url).host == canvas_host:
+                headers["Authorization"] = f"Bearer {canvas_client.CANVAS_API_TOKEN}"
+            confirm = await client.get(confirm_url, headers=headers)
             confirm.raise_for_status()
             file_obj = confirm.json()
         else:

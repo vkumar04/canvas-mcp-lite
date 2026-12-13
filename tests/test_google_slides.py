@@ -4,7 +4,7 @@ import json
 import pytest
 
 from canvas_mcp_lite import google_client
-from canvas_mcp_lite.tools import google_slides
+from canvas_mcp_lite.tools import google_common, google_slides
 
 PRES_ID = "1zYxWvUtSrQpOnMlKjIhGfEdCbA9876543210_-abcd"
 SLIDES_URL = f"https://docs.google.com/presentation/d/{PRES_ID}/edit#slide=id.p"
@@ -389,7 +389,7 @@ def test_permission_error_names_connected_account(monkeypatch):
         return "hayley@example.edu"
 
     monkeypatch.setattr(google_slides, "google_request", fake_request)
-    monkeypatch.setattr(google_slides, "connected_account_email", fake_email)
+    monkeypatch.setattr(google_common, "connected_account_email", fake_email)
     result = asyncio.run(google_slides.read_google_slides(SLIDES_URL))
     assert "hayley@example.edu" in result and "Slides API" in result
 

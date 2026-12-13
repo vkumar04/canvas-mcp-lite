@@ -9,13 +9,17 @@ without putting its value in this file. Removing an entry from `env` makes
 `railway config apply` DELETE that variable, so keep every secret listed.
 """
 
-from railway_sdk import define_railway, preserve, project, service
+from railway_sdk import define_railway, github, preserve, project, service
 
 
 @define_railway
 def main(ctx=None):
     canvas_mcp_lite = service(
         "canvas-mcp-lite",
+        # Deploys every push to main. Also turn on "Wait for CI" in the
+        # service's settings (not settable here) so a failing test run skips
+        # the deploy.
+        source=github("vkumar04/canvas-mcp-lite", branch="main"),
         start="python -m canvas_mcp_lite.server",
         replicas={"us-east4-eqdc4a": 1},
         env={

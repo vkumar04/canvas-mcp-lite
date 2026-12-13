@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import io
 import zipfile
-from typing import Optional, Union
+from typing import Union
 from xml.etree import ElementTree
 
 import httpx

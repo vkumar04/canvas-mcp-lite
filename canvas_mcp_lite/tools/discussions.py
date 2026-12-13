@@ -39,9 +39,10 @@ async def get_discussion_topic_details(course_identifier: Union[str, int], topic
 
 
 async def create_discussion_topic(
-    course_identifier: Union[str, int], title: str, message: str, published: bool = True
+    course_identifier: Union[str, int], title: str, message: str, published: bool = False
 ) -> str:
-    """Create a new (non-announcement) discussion topic."""
+    """Create a new (non-announcement) discussion topic. It is created
+    unpublished (hidden from students) unless published=True."""
     course_id = await get_course_id(course_identifier)
     result = await canvas_request(
         "POST",
@@ -61,7 +62,7 @@ async def list_discussion_entries(course_identifier: Union[str, int], topic_id: 
     for e in entries:
         lines.append(
             f"ID: {e.get('id')} | user_id={e.get('user_id')} | "
-            f"{e.get('recent_replies', []).__len__()} recent replies | "
+            f"{len(e.get('recent_replies') or [])} recent replies | "
             f"posted {format_date(e.get('created_at'))}\n"
             f"{e.get('message', '')}"
         )

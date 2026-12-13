@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 from dotenv import load_dotenv
@@ -55,11 +55,16 @@ def _client() -> httpx.AsyncClient:
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
 
 
+def _canvas_throttled(response: httpx.Response) -> bool:
+    return response.status_code == 403 and "Rate Limit Exceeded" in response.text
+
+
 async def _request_with_retry(
     client: httpx.AsyncClient,
     method: str,
     url: str,
     idempotent: Optional[bool] = None,
+    throttled: Callable[[httpx.Response], bool] = _canvas_throttled,
     **kwargs: Any,
 ) -> httpx.Response:
     """Send a request, retrying transient failures when it is safe to do so.
@@ -70,7 +75,8 @@ async def _request_with_retry(
     timeout or 5xx on a write is ambiguous: Canvas may have already saved the
     grade and comment, and resending would duplicate the comment. Those are
     surfaced to the caller instead. Pass idempotent=True for writes that are
-    safe to repeat (e.g. GraphQL post/hide grades)."""
+    safe to repeat (e.g. GraphQL post/hide grades). `throttled` says whether a
+    response is the API's rate limiter (Canvas and Google signal it differently)."""
     if idempotent is None:
         idempotent = method.upper() in _IDEMPOTENT_METHODS
     last_error: Optional[Exception] = None
@@ -89,7 +95,7 @@ async def _request_with_retry(
             last_error = exc
             response = None
         if response is not None:
-            if response.status_code == 403 and "Rate Limit Exceeded" in response.text:
+            if throttled(response):
                 pass  # throttled before processing — safe for any method
             elif response.status_code >= 500 and idempotent:
                 pass

@@ -3,7 +3,8 @@ import asyncio
 import pytest
 
 from canvas_mcp_lite import google_client
-from canvas_mcp_lite.tools import google_docs
+from canvas_mcp_lite.google_client import GoogleAPIError
+from canvas_mcp_lite.tools import google_common, google_doc_forensics, google_docs, google_text
 
 DOC_ID = "1a2B3c4D5e6F7g8H9i0JkLmNoPqRsTuVwXyZ_-abcde"
 
@@ -106,33 +107,33 @@ def _document(*paragraphs):
 
 def test_locate_range_maps_to_doc_indices():
     doc = _document("The thesis is weak.\n", "But the evidence is strong.\n")
-    assert google_docs._locate_range(doc, "thesis") == (5, 11)
+    assert google_text.locate_range(doc, "thesis") == (5, 11)
     # Second paragraph starts at 1 + len("The thesis is weak.\n") == 21
-    assert google_docs._locate_range(doc, "evidence") == (29, 37)
+    assert google_text.locate_range(doc, "evidence") == (29, 37)
 
 
 def test_locate_range_tolerates_whitespace_and_missing_text():
     doc = _document("A claim that\nspans a line break.\n")
-    assert google_docs._locate_range(doc, "claim   that spans") == (3, 19)
-    assert google_docs._locate_range(doc, "nowhere in the doc") is None
+    assert google_text.locate_range(doc, "claim   that spans") == (3, 19)
+    assert google_text.locate_range(doc, "nowhere in the doc") is None
 
 
 def test_locate_range_counts_utf16_units_and_occurrences():
     # The emoji is one Python char but two Docs indices, so text after it shifts.
     doc = _document("Nice 😄 work. Nice work.\n")
-    assert google_docs._locate_range(doc, "work", occurrence=1) == (9, 13)
-    assert google_docs._locate_range(doc, "work", occurrence=2) == (20, 24)
-    assert google_docs._locate_range(doc, "work", occurrence=3) is None
+    assert google_text.locate_range(doc, "work", occurrence=1) == (9, 13)
+    assert google_text.locate_range(doc, "work", occurrence=2) == (20, 24)
+    assert google_text.locate_range(doc, "work", occurrence=3) is None
 
 
 def test_locate_range_folds_smart_punctuation_and_case():
     # Docs auto-converts quotes/dashes as students type; the LLM quotes ASCII.
     doc = _document("The author\u2019s \u201cbold\u201d claim \u2014 stated twice.\n")
-    assert google_docs._locate_range(doc, "the author's \"bold\" claim - stated") == (1, 35)
+    assert google_text.locate_range(doc, "the author's \"bold\" claim - stated") == (1, 35)
     # Folding must not shift indices for text after an ellipsis (1 char -> 3).
     doc = _document("First\u2026 then second.\n")
-    assert google_docs._locate_range(doc, "then second") == (8, 19)
-    assert google_docs._locate_range(doc, "First... then") == (1, 12)
+    assert google_text.locate_range(doc, "then second") == (8, 19)
+    assert google_text.locate_range(doc, "First... then") == (1, 12)
 
 
 def test_locate_range_end_stops_before_inline_object():
@@ -152,8 +153,8 @@ def test_locate_range_end_stops_before_inline_object():
             ]
         }
     }
-    assert google_docs._locate_range(doc, "word") == (1, 5)
-    assert google_docs._locate_range(doc, "next") == (6, 10)
+    assert google_text.locate_range(doc, "word") == (1, 5)
+    assert google_text.locate_range(doc, "next") == (6, 10)
 
 
 def test_locate_range_reads_table_cells():
@@ -188,7 +189,7 @@ def test_locate_range_reads_table_cells():
             ]
         }
     }
-    assert google_docs._locate_range(doc, "wording") == (45, 52)
+    assert google_text.locate_range(doc, "wording") == (45, 52)
 
 
 def test_comment_anchors_via_docs_api(monkeypatch):
@@ -366,7 +367,7 @@ def test_analyze_changelog_sessions_and_pastes():
         [{"ty": "mlti", "mts": [{"ty": "is", "ibi": 1, "s": "x" * 250}]}, t0 + 32 * minute, "u1"],
         ["not-a-valid-entry"],
     ]
-    stats = google_docs._analyze_changelog(changelog)
+    stats = google_doc_forensics._analyze_changelog(changelog)
     assert stats["events"] == 4
     assert len(stats["sessions"]) == 2
     assert stats["total_ins"] == 11 + 250
@@ -384,7 +385,7 @@ def test_permission_error_names_connected_account(monkeypatch):
         return "hlawson3@charlotte.edu"
 
     monkeypatch.setattr(google_docs, "google_request", fake_request)
-    monkeypatch.setattr(google_docs, "connected_account_email", fake_email)
+    monkeypatch.setattr(google_common, "connected_account_email", fake_email)
     result = asyncio.run(google_docs.read_google_doc(DOC_ID))
     assert "hlawson3@charlotte.edu" in result
     assert "share" in result.lower()
@@ -545,7 +546,7 @@ def test_edit_text_through_text_spans_a_section(monkeypatch):
 def test_delete_last_paragraph_keeps_differently_styled_neighbor():
     content = _document("Heading\n", "Body.\n")["body"]["content"]
     content[1]["paragraph"]["paragraphStyle"] = {"namedStyleType": "HEADING_1"}
-    assert google_docs._widen_to_paragraphs(content, 9, 14) == (9, 14)
+    assert google_text.widen_to_paragraphs(content, 9, 14) == (9, 14)
 
 
 def test_delete_keeps_newline_before_table_and_rejects_cross_cell_ranges():
@@ -556,11 +557,11 @@ def test_delete_keeps_newline_before_table_and_rejects_cross_cell_ranges():
     cells = [{"content": [para(9, "aa\n")]}, {"content": [para(13, "bb\n")]}]
     table = {"startIndex": 7, "endIndex": 16, "table": {"tableRows": [{"tableCells": cells}]}}
     content = [para(1, "Intro\n"), table, para(16, "Outro\n")]
-    assert google_docs._widen_to_paragraphs(content, 1, 6) == (1, 6)
-    assert google_docs._shared_container(content, 9, 11) is cells[0]["content"]
-    assert google_docs._shared_container(content, 9, 15) is None  # cell to cell
-    assert google_docs._shared_container(content, 1, 11) is None  # body into a cell
-    assert google_docs._shared_container(content, 1, 21) is content  # whole table inside
+    assert google_text.widen_to_paragraphs(content, 1, 6) == (1, 6)
+    assert google_text.shared_container(content, 9, 11) is cells[0]["content"]
+    assert google_text.shared_container(content, 9, 15) is None  # cell to cell
+    assert google_text.shared_container(content, 1, 11) is None  # body into a cell
+    assert google_text.shared_container(content, 1, 21) is content  # whole table inside
 
 
 def test_link_text_sets_and_removes_link(monkeypatch):
@@ -601,3 +602,27 @@ def test_link_text_changes_nothing_on_bad_input(monkeypatch, quote, url, message
     calls = _edit_harness(monkeypatch, "See the syllabus.\n")
     assert message in asyncio.run(google_docs.link_text_in_google_doc(DOC_ID, quote, url))
     assert not _batch(calls)
+
+
+def test_forensics_names_a_broken_revision_endpoint_instead_of_sharing(monkeypatch):
+    async def fake_request(method, path, params=None, json_body=None, raw=False):
+        if path.startswith("/files/"):
+            return {"name": "Essay"}
+        if path.endswith("/revisions/tiles"):
+            return "<html>not json</html>"
+        raise AssertionError(path)
+
+    monkeypatch.setattr(google_doc_forensics, "google_request", fake_request)
+    result = asyncio.run(google_doc_forensics.get_google_doc_forensics(DOC_ID))
+    assert "endpoint gave an unreadable reply" in result and "shared fine" in result
+
+    async def no_access(method, path, params=None, json_body=None, raw=False):
+        raise GoogleAPIError(404, "not found", path)
+
+    monkeypatch.setattr(google_doc_forensics, "google_request", no_access)
+    monkeypatch.setattr(google_common, "connected_account_email", _no_email)
+    assert "Can't access Google Doc" in asyncio.run(google_doc_forensics.get_google_doc_forensics(DOC_ID))
+
+
+async def _no_email():
+    return ""

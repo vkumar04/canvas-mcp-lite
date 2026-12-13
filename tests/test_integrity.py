@@ -2,7 +2,6 @@ import asyncio
 import datetime
 import io
 
-import pytest
 from docx import Document
 
 from canvas_mcp_lite.tools import integrity

@@ -85,7 +85,7 @@ async def delete_announcement(course_identifier: Union[str, int], announcement_i
 
 async def bulk_delete_announcements(course_identifier: Union[str, int], announcement_ids: str) -> str:
     """Delete multiple announcements at once. announcement_ids is a comma-separated list of IDs
-    (get them from list_announcements first). This cannot be undone."""
+    (get them from list_announcements first). Permanent: this cannot be undone."""
     course_id = await get_course_id(course_identifier)
     ids = [i.strip() for i in announcement_ids.split(",") if i.strip()]
     results = []
