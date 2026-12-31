@@ -132,6 +132,7 @@ async def smoke_doc(gr, docs_api, created: list[str]) -> None:
 
 async def smoke_slides(gr, slides_api, created: list[str]) -> None:
     from canvas_mcp_lite.tools import google_slides as gs
+    from canvas_mcp_lite.tools import google_slides_color as gc
 
     spec = [{"title": "Smoke deck", "layout": "title"},
             {"title": "Claims", "body": "- Arguable claim\n- Specific claim", "notes": "Say hi"}]
@@ -155,6 +156,20 @@ async def smoke_slides(gr, slides_api, created: list[str]) -> None:
                "replaced")
     await step("slides: link_text_in_google_slides",
                gs.link_text_in_google_slides(pid, body_id, "Specific claim", "https://example.edu"), "Linked")
+    sid = slide["objectId"]
+    await step("slides: set_google_slides_text_color", gc.set_google_slides_text_color(pid, title_id, "#FFFF00"), "Set text")
+    await step("slides: set_google_slides_text_color (words)",
+               gc.set_google_slides_text_color(pid, body_id, "ACCENT1", "Debatable"), "Set text")
+    await step("slides: set_google_slides_fill_color",
+               gc.set_google_slides_fill_color(pid, f"{sid},{body_id}", "#112233"), "Set fill")
+    await step("slides: get_google_slides_colors", gc.get_google_slides_colors(pid, sid), "background: #112233")
+    await step("slides: colors read back", gc.get_google_slides_colors(pid, sid), "text #FFFF00")
+    await step("slides: box fill reads back", gc.get_google_slides_colors(pid, sid), f"id={body_id}] fill: #112233")
+    await step("slides: clear fill", gc.set_google_slides_fill_color(pid, f"{sid},{body_id}", "none"), "Set fill")
+    await step("slides: reset text color", gc.set_google_slides_text_color(pid, title_id, "default"), "Set text")
+    await step("slides: box fill cleared", gc.get_google_slides_colors(pid, sid), f"id={body_id}] fill: none")
+    await step("slides: background cleared", gc.get_google_slides_colors(pid, sid), "background: #FFFFFF")
+    await step("slides: text color reset", gc.get_google_slides_colors(pid, sid), "[inherited]")
     await step("slides: replace_text_in_google_slides", gs.replace_text_in_google_slides(pid, "Debatable", "Contestable"),
                "Replaced 1 occurrence")
     await step("slides: update_google_slide_notes", gs.update_google_slide_notes(pid, slide["objectId"], "New notes"),
